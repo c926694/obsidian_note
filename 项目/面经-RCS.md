@@ -6,14 +6,14 @@
 
 ## 简历描述对应的六条主线
 
-- **多车通行管理**：固定路段统一对向车辆的冲突范围，车身几何计算覆盖网格，Redis Lua 对批量网格占用进行原子判断。
-- **让行和充电**：让行点需要满足通道净距、路径和占用条件，充电策略根据电量决定是否可接业务、继续充电或腾出桩位。
-- **任务恢复**：暂停异常子任务及其任务组，重试后重新进入调度，由当前车况和路权决定后续执行。
-- **订单恢复**：根据车辆状态确认接单，区分原订单更新与取消后换单，使用停稳采样和前向节点约束重发起点。
-- **取放动作编排**：在允许的路段并行执行车辆移动与机构动作，以车辆和机构两边的结果推进任务。
-- **载具同步和现场排查**：RCS 保存载具位置，FMS 按投影同步。通过状态快照、DI/DO 变化和原始报文定位现场问题。
+- **多车调度与自动充电**：固定路段统一通行资源标识，Redis Lua 实现同向共享、对向互斥和批量网格原子占用。让行考虑通道净距和在途路线，三档电量策略支持任务打断充电和低电量车优先占桩。
+- **任务暂停与重试**：异常时暂停子任务及所属任务组。重试时分别恢复为「待下发」和「待执行」，由调度重新规划。
+- **VDA5050 订单恢复**：处理 90006 时取消旧单、采样确认停稳并从前向节点换单重发。正常的 `newBaseRequest` 使用原订单号并递增 `orderUpdateId`。
+- **叉车取放动作并行**：允许的路段内并行执行车辆移动和机构动作，两边均完成后再推进。高度根据库位、货架层高和载具配置解析，移动中应用举升上限。
+- **载具出入库与 FMS 同步**：入库放货后绑定目标库位，出库放货后解除绑定。RCS 保存位置，再通过退避重试与定期对账同步 FMS。
+- **状态监控**：查询位置、电量、运行模式和告警。按类型过滤原始报文，单文件按 100 MB 轮转，目录总量限制为 15 GB。记录 DI/DO 变化，超时或中止时释放选位 DO。
 
-两份简历的并发车辆数分别写了 **4 台**和 **7 台**。面试前以实际测试或现场记录核对车辆数、同时在途数量、地图、任务类型和运行时长。能确认多车联调时，可以描述具体的通行或让行场景，并说明当时观察到了什么。
+最新简历写的是 **4 台车并发运行**。被追问时，准备说明验证环境、同时在途的任务、运行时长，以及观察到的通行、让行或充电行为。具体条件以现场记录或测试记录为准。
 
 ## 一、项目和个人职责
 
@@ -36,7 +36,7 @@
 我会给出一条能核对的记录，例如变更提交、回归用例或现场日志。回答时说明我的修改对象、判断依据和观察到的行为。如果问题由几个人一起解决，我会说明是谁反馈、我修改了什么、谁负责现场验证。遇到用到既有模块的地方，我会讲清楚我怎样复用它、在哪个接口接入，以及这次修改影响了哪部分执行流程。这样能说明我做过什么，也方便面试官顺着同一个案例追问。
 
 **追问：这个项目有没有上线，实际跑过多少车？**  
-我会把本地模拟、现场联调和生产运行分开说明。车辆注册数、在线数和同时执行任务数需要各有依据。两版简历的数字尚待核对，所以我会以排班记录、车辆订单日志和测试持续时间来确认具体数字。若只能证明一次多车联调，我会描述参与车辆、地图、任务和验证结果，并说明这次测试覆盖了什么。现场曾出现一次某种现象，也需要与连续稳定运行的证据分别讲清。
+简历写了 4 台车并发运行。我会用对应的联调或测试说明在哪张地图上跑了哪些任务，是否同时处于执行状态，以及如何从车辆订单日志核对并发。若被问到上线，我会说明本地模拟、现场联调和生产运行分别有哪些记录。运行时长和最大容量需要单独核实，可以用四车场景中实际观察到的放行、让行和充电行为说明验证范围。
 
 ## 二、多车调度、通行权限和充电
 
@@ -129,7 +129,7 @@
 ### 18. 仓库里的站点、货架、库位和载具怎么建模？
 
 **参考口播**  
-我会以一只托盘的入库过程解释。站点表达车辆导航或取放的位置，货架表达所属货架和层等配置，库位表达可以放置载具的具体格口，载具记录当前关联的位置。调度所需的几何位置、目标高度和业务占用关系分别从对应对象获得。入库成功后建立载具与目标库位关联，出库取放后按实际动作结果更新绑定。面试时我会用一个包含多层或多个格口的货架解释模型如何表达。库位和车辆位置的具体互斥、清空规则使用当前实现及接口文档核对。
+我会以一只托盘的出入库过程解释。站点表达车辆导航或取放的位置，货架保存层等配置，库位表示承载托盘的具体格口，载具记录当前关联的位置。入库放货完成后，RCS 将载具绑定到目标库位。出库到接驳点并放货完成后，RCS 解除库位绑定。把绑定变更放在放货完成之后，可以让系统记录反映已经完成的动作。面试时我会用一个多层货架说明如何找到目标格口。
 
 ### 19. FMS 调用失败，叉车已经放货，系统怎么办？
 
@@ -169,11 +169,11 @@
 
 | 问题 | 证据位置 |
 |------|----------|
-| 01–03，架构与职责 | [RCS README](/Users/chenpeng/Projects/RCS/RCS/README.md) · [简历第一份](/Users/chenpeng/Projects/resume/resume.tex:136) · [简历第二份](/Users/chenpeng/Projects/resume/resume_simple_bilibili.tex:128) |
+| 01–03，架构与职责 | [最新 Go 开发简历](/Users/chenpeng/Projects/resume/go开发.pdf) · [RCS README](/Users/chenpeng/Projects/RCS/RCS/README.md) |
 | 04–07，固定路段与网格 | [固定路段索引](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/plan/fixedseg.go) · [车身网格](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/plan/footprint.go) · [Redis 路段占用](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/traffic/redis.go) · [批量网格占用](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/traffic/redis_grid.go) |
 | 08–09，让行与充电 | [冲突处理](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/conflict.go) · [循环等待识别](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/waitfor.go) · [充电调度](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/charging.go) |
 | 10、14，恢复 | [子任务重试入口](/Users/chenpeng/Projects/RCS/RCS/rpc/orchestrator/internal/logic/retrytasklogic.go:29) · [任务组恢复](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/recovery_run.go) · [在途记录](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/store/recovery.go) |
 | 11–13，车端订单 | [接单判断](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/orderaccept.go:24) · [取消及换单](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/cancelresend.go:46) · [请求新路段](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/scheduler.go:5961) |
 | 15–17，取放机构 | [异步机构执行](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/mechanism.go:109) · [高度解析](/Users/chenpeng/Projects/RCS/RCS/common/heightsolve/solve.go) · [16 位高度直写](/Users/chenpeng/Projects/RCS/RCS/rpc/vda/internal/mechanism/heightword.go:95) · [DI/DO 快照](/Users/chenpeng/Projects/RCS/RCS/rpc/vda/internal/mechanism/dido.go:271) |
-| 18–19，库位与 FMS | [库位模型迁移](/Users/chenpeng/Projects/RCS/RCS/common/db/migrations/157_rcs_storage_location_model.sql) · [载具位置同步](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/fms_carrier_storage.go:47) |
+| 18–19，库位与 FMS | [库位模型迁移](/Users/chenpeng/Projects/RCS/RCS/common/db/migrations/157_rcs_storage_location_model.sql) · [出入库绑定](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/third_party_rcs.go:939) · [载具位置同步](/Users/chenpeng/Projects/RCS/RCS/rpc/dispatch/internal/sched/fms_carrier_storage.go:47) |
 | 20–21，观测与验证 | [原始报文记录](/Users/chenpeng/Projects/RCS/RCS/rpc/vda/internal/mqtt/rawlog.go) · [车端状态快照](/Users/chenpeng/Projects/RCS/RCS/rpc/vda/internal/mqtt/statestore.go) · [阶段联调记录](/Users/chenpeng/Projects/RCS/RCS/docs/rcs-summary-20260925.md) |
