@@ -49,7 +49,7 @@
 
 | 类型 | 消费端怎么使用 | 典型场景 |
 |------|----------------|----------|
-| **传统 `DefaultMQPushConsumer`** | SDK 内部拉取并分发给监听器，通过回调返回结果，按队列分配 | 传统 Remoting 应用 |
+| **传统 `DefaultMQPushConsumer`** | 默认按队列分配，SDK 内部拉取并分发给监听器，通过回调返回结果 | 传统 Remoting 应用 |
 | **5.x gRPC `PushConsumer`** | SDK 在后台长轮询并维护本地缓冲，调用监听器处理消息 | 应用只需实现消费回调 |
 | **5.x `SimpleConsumer`** | 应用调用 `receive` 获取消息，业务成功后调用 `ack`，自行管理处理并发 | 应用需要控制拉取批次、并发和不可见时长 |
 | **队列级 Pull Consumer** | 应用管理队列拉取和消费进度 | 需要按队列控制进度的场景 |
@@ -79,25 +79,20 @@ sequenceDiagram
 **Consumer 消费流程**
 
 1. 消费者以指定的 Consumer Group 订阅 Topic。组内实例使用一致的订阅条件。
-2. 队列级客户端按分配到的队列和消费进度获取消息。5.x 消息级客户端由服务端分配具体消息。
+2. 队列级客户端按分配到的队列和消费进度获取消息。5.x gRPC 客户端通过 Proxy 请求消息，由 Broker 处理交付和逐条确认。
 3. 消费者执行业务操作，并等待业务事务提交。
 4. 队列级客户端按 SDK 语义反馈结果并维护进度。5.x PushConsumer 返回成功，SimpleConsumer 显式调用 `ack`。
 5. 失败时进入相应的重试流程。可回溯范围随消息保留情况变化。
 
-## 重平衡（Rebalance）
+## 消费负载均衡与队列重分配
 
-**什么时候发生？** 消费实例加入或退出、Broker 扩容或队列路由发生变化时，消费负载可能重新分配。
+**传统客户端怎么重分配队列？** 以集群消费、默认启用客户端重分配的 `DefaultMQPushConsumer` 为例，客户端取得 Topic 的队列列表和 Broker 提供的同组消费者 ID 列表，对两份列表排序，再调用 `AllocateMessageQueueStrategy` 算出自己负责的队列。组成员或队列列表变化后，客户端按新结果增减本地消费队列。这一流程在源码中的入口是 `RebalanceImpl.doRebalance`。
 
-| 模式 | 分配方式 | 对扩容的影响 |
-|------|----------|--------------|
-| **队列级** | 同一组内，一个队列在同一时刻分配给一个客户端 | 客户端数量超过可分配队列数时，额外客户端可能空闲 |
-| **消息级** | 同一队列中不同的普通消息可以交给同组的多个客户端 | 可以在队列内增加并发。同一 FIFO Message Group 仍需按顺序处理 |
+**队列级重分配对消费有什么影响？** 分配稳定后，同组每个队列由一个实例负责。变化期间，各实例获知新成员列表的时间可能不同，新实例也可能从已保存的进度重新处理一部分消息，因此业务需要幂等。
 
-**5.x Broker 支持哪种？** 两种都支持。传统 `DefaultMQPushConsumer` 接入 5.x Broker 时仍按队列分配。5.x gRPC `PushConsumer` 和 `SimpleConsumer` 支持消息级负载均衡。
+**5.x gRPC 客户端怎么分配？** `PushConsumer` 和 `SimpleConsumer` 使用消息级负载均衡。多个同组实例可以通过 Proxy 请求同一队列里的普通消息，Broker 在交付后按消息设置不可见时长，并处理逐条确认。实例退出时，未确认的消息可依照重试策略再次交付。同一个 FIFO Message Group 仍需按顺序处理。
 
-**重平衡期间为什么还需要幂等？** 旧消费者可能已经完成业务，消费结果尚未被确认或消费进度尚未保存。重新分配后，新消费者可能再次收到这条消息。
-
-[消费者负载均衡](https://rocketmq.apache.org/docs/featureBehavior/08consumerloadbalance/)
+[RocketMQ 5.3.4 队列重分配源码](https://github.com/apache/rocketmq/blob/rocketmq-all-5.3.4/client/src/main/java/org/apache/rocketmq/client/impl/consumer/RebalanceImpl.java#L207) · [消费者负载均衡](https://rocketmq.apache.org/docs/featureBehavior/08consumerloadbalance/) · [消费重试](https://rocketmq.apache.org/docs/featureBehavior/10consumerretrypolicy/)
 
 ## Kafka vs RabbitMQ vs RocketMQ
 
