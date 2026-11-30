@@ -8,7 +8,7 @@
 | **NameServer**     | 接收 Broker 路由注册，为客户端提供 Topic、队列与 Broker 地址信息              |
 | **Broker**         | 接收、存储和投递消息，处理消费进度、消费确认和重试                                |
 | **Consumer**       | 获取消息、执行业务逻辑并反馈处理结果                                       |
-| **Consumer Group** | 定义一套订阅和消费进度。订单、库存和通知服务可以为同一个 Topic 各建一个组                 |
+| **Consumer Group** | 定义一套 业务消费进度。订单、库存和通知服务可以为同一个 Topic 各建一个组                 |
 | **Proxy**          | 为 5.x gRPC SDK 提供接入层。可与 Broker 同进程部署，也可独立部署              |
 | **Controller**     | 在 Controller 模式下管理 Broker 副本状态和主节点选举，可独立部署或嵌入 NameServer |
 
