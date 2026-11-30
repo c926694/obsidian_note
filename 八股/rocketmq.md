@@ -18,20 +18,25 @@
 
 [RocketMQ 部署方式](https://rocketmq.apache.org/docs/deploymentOperations/01deploy/) · [RocketMQ 自动切换部署](https://rocketmq.apache.org/docs/deploymentOperations/03autofailover/)
 
-## Topic → MessageQueue → Offset 关系
+### Topic、MessageQueue 和 Broker 存储
 
 | 概念                   | 作用                                      |
 | -------------------- | --------------------------------------- |
 | **Topic**            | 消息的逻辑分类，例如 `order-events`               |
-| **MessageQueue**     | Topic 的逻辑队列。多个队列承载并行读写，队列路由包含所属 Broker  |
+| **MessageQueue**     | 客户端用于路由和消费分配的逻辑队列，由 `topic`、`brokerName` 和 `queueId` 标识 |
+| **ConsumeQueue**     | Broker 为对应逻辑队列维护的消费索引。索引项保存消息在 CommitLog 中的物理位置和消息大小等信息 |
+| **CommitLog**        | Broker 保存完整消息的物理日志。同一个 Broker 上的多个逻辑队列可以共用这份日志 |
+| **IndexFile**        | Broker 按 Topic 和消息 Key 查询消息时使用的索引 |
 | **Queue Offset**     | 消息在所属逻辑队列里的位置，每个队列独立编号                  |
 | **CommitLog Offset** | 消息在 Broker 物理日志中的位置，存储层可以用它定位消息正文       |
 | **Consumer Offset**  | 队列级消费时，消费组在对应队列上的进度。不同消费组可以独立推进         |
 | **Tag / Key**        | Tag 用于订阅过滤，Key 用于按业务标识查询消息。业务幂等需要在消费端实现 |
 
+**MessageQueue 和 ConsumeQueue 怎么配合？** Producer 根据 `MessageQueue` 选择发送目标。Broker 将消息追加到 CommitLog，再为对应的 ConsumeQueue 建立索引。以队列级拉取为例，Broker 收到目标队列和 Queue Offset 后，先查对应的 ConsumeQueue，取得 CommitLog Offset，再读取消息正文并返回给 Consumer。
+
 例如，订单创建消息写入 `order-events`。库存组和通知组各自订阅，同一条消息可以分别触发库存处理和通知处理。消费成功后，消息正文仍按 Broker 的保留策略存储，可以在保留范围内回溯。磁盘空间不足时，历史文件可能提前清理。
 
-[消费进度](https://rocketmq.apache.org/docs/featureBehavior/09consumerprogress/) · [消息存储与清理](https://rocketmq.apache.org/docs/featureBehavior/11messagestorepolicy/)
+[MessageQueue 源码](https://github.com/apache/rocketmq/blob/rocketmq-all-5.3.4/common/src/main/java/org/apache/rocketmq/common/message/MessageQueue.java) · [消费进度](https://rocketmq.apache.org/docs/featureBehavior/09consumerprogress/) · [消息存储与清理](https://rocketmq.apache.org/docs/featureBehavior/11messagestorepolicy/)
 
 ## 高吞吐核心机制
 
