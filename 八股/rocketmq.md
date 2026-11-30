@@ -20,6 +20,12 @@
 
 ### Topic、MessageQueue 和 Broker 存储
 
+**先确定 `MessageQueue`，再查对应的 `ConsumeQueue`**。
+
+1. **写入时**，同一个 Broker 上各个 Topic 的队列共享一份 `CommitLog`，里面保存的是完整的消息记录。
+2. **读取时**，消费者指定 `MessageQueue` 和要读的 `Queue Offset`。Broker 在对应的 `ConsumeQueue` 中按这个编号查索引，得到 `CommitLog Offset`。
+3. **消费时**，Broker 按这个物理偏移量从 `CommitLog` 读取消息正文，返回给消费者处理。
+
 | 概念                   | 作用                                      |
 | -------------------- | --------------------------------------- |
 | **Topic**            | 消息的逻辑分类，例如 `order-events`               |
