@@ -2,15 +2,15 @@
 
 ## 核心架构
 
-| 组件 | 核心作用 |
-|------|----------|
-| **Producer** | 查询 Topic 路由，选择 MessageQueue 发送消息，处理发送结果和重试 |
-| **NameServer** | 接收 Broker 路由注册，为客户端提供 Topic、队列与 Broker 地址信息 |
-| **Broker** | 接收、存储和投递消息，处理消费进度、消费确认和重试 |
-| **Consumer** | 获取消息、执行业务逻辑并反馈处理结果 |
-| **Consumer Group** | 定义一套订阅和消费进度。订单、库存和通知服务可以为同一个 Topic 各建一个组 |
-| **Proxy** | 为 5.x gRPC SDK 提供接入层。可与 Broker 同进程部署，也可独立部署 |
-| **Controller** | 在 Controller 模式下管理 Broker 副本状态和主节点选举，可独立部署或嵌入 NameServer |
+| 组件                 | 核心作用                                                     |
+| ------------------ | -------------------------------------------------------- |
+| **Producer**       | 查询 Topic 路由，选择 MessageQueue 发送消息，处理发送结果和重试               |
+| **NameServer**     | 接收 Broker 路由注册，为客户端提供 Topic、队列与 Broker 地址信息              |
+| **Broker**         | 接收、存储和投递消息，处理消费进度、消费确认和重试                                |
+| **Consumer**       | 获取消息、执行业务逻辑并反馈处理结果                                       |
+| **Consumer Group** | 定义一套订阅和消费进度。订单、库存和通知服务可以为同一个 Topic 各建一个组                 |
+| **Proxy**          | 为 5.x gRPC SDK 提供接入层。可与 Broker 同进程部署，也可独立部署              |
+| **Controller**     | 在 Controller 模式下管理 Broker 副本状态和主节点选举，可独立部署或嵌入 NameServer |
 
 **客户端怎么找到 Broker？** 以传统 Remoting 客户端为例，Broker 向配置的 NameServer 注册路由，客户端查询路由并缓存，然后直接访问 Broker。普通消息的收发经过 Broker。使用 5.x gRPC SDK 时，客户端连接 Proxy。
 
