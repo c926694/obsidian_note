@@ -225,6 +225,29 @@ sequenceDiagram
 
 [4.x 延迟消息](https://rocketmq.apache.org/docs/4.x/producer/04message3/) · [5.x 延迟消息](https://rocketmq.apache.org/docs/featureBehavior/02delaymessage/)
 
+## 多个异步任务如何按顺序执行，失败后如何继续
+
+**场景。** 一个订单依次执行扣减库存、创建物流、增加积分、发送通知。每一步由不同 Worker 异步处理，前一步成功后才允许调度下一步。
+
+| 组件 | 职责 |
+|------|------|
+| **Engine** | 保存工作流及子任务状态，消费执行结果，调度下一步 |
+| **Worker** | 执行具体业务，保证业务操作幂等，发布执行结果 |
+| **RocketMQ** | 通过 `TASK_EXECUTE` 传递执行指令，通过 `TASK_RESULT` 传递业务结果 |
+| **MySQL + Outbox** | 将本地状态和待发送消息写入同一个事务，由后台发布器补发 |
+
+**第一阶段：创建并调度。** Engine 创建主任务和子任务。用 `task_id` 标识流程，`step_id` 标识子任务，`step_no` 表示顺序，`(task_id, step_no)` 建立唯一约束。首个子任务标记为 `RUNNING`，其余保持 `PENDING`。这里的 `RUNNING` 表示执行指令已安排发送。状态变更与 `TASK_EXECUTE` 的 Outbox 记录一起提交。执行消息携带 `task_id`、`step_id`、`attempt` 和 `action`。
+
+**第二阶段：执行并反馈。** Worker 以 `step_id` 作为业务幂等键。对于本库操作，在同一个事务里通过唯一约束或条件更新取得执行资格，执行业务并写入 `TASK_RESULT` 的 Outbox 记录。确认该子任务已经成功时，跳过业务并直接 ACK，已保存的结果由 Outbox 继续发送。新的执行成功时，在事务提交后 ACK。涉及第三方接口时，将同一个 `step_id` 作为幂等键传给对方，结果不明确时先查询或核对再决定是否重试。
+
+**第三阶段：接收结果并推进。** Engine 订阅 `TASK_RESULT`，从消息中的 `step_id`、`attempt` 和执行结果确认当前步骤是否成功。它用条件更新将本次执行的 `RUNNING` 改为 `SUCCESS`，同时把下一步从 `PENDING` 改为 `RUNNING` 并写入执行 Outbox；最后一步成功时更新主任务状态。这些修改在 Engine 的同一个本地事务中提交，随后 ACK。重复结果或旧执行轮次的结果无法再次推进流程。ACK 表示本条消息已处理，工作流根据 `TASK_RESULT` 推进。
+
+**第四阶段：失败与恢复。** 短暂失败可以让本地事务回滚，等待 RocketMQ 重新投递。同一次执行的消息重投保留原 `attempt`。明确结束本轮执行时，Worker 保存本轮失败结果并通过 Outbox 发布，重复收到同一轮指令时沿用已保存的结果。Engine 将当前子任务标记为 `FAILED`，后续步骤保持 `PENDING`。恢复时，只将失败步骤重新调度，增加 `attempt` 并保留原 `step_id`。执行消息进入 DLQ 时，按 `step_id` 和 `attempt` 核对结果并暂停仍未结束的流程，交由人工处理或按业务执行 Saga 补偿。
+
+**两处 Outbox 各解决什么问题？** Worker 的 Outbox 保证业务成功后，结果可以继续发布。Engine 的 Outbox 保证下一步已安排后，执行指令可以继续发布。后台发布器在 Broker 确认后标记已发送。如果发送成功后发布器在更新记录前退出，消息可能再次发送，由 Worker 的业务幂等和 Engine 的状态条件更新处理。
+
+**是否需要 Message Group？** 普通消息即可。Engine 收到当前步骤的成功结果后才安排下一步，因此业务依赖由持久化状态和调度条件保证。Message Group 可用于有独立 FIFO 投递要求的场景。
+
 # 消息堆积
 
 ## 积压原因
