@@ -309,17 +309,10 @@ Inbox 是消费侧的去重记录。消费记录和业务修改在同一个本�
 
 ## 排查步骤
 
-1. **确定范围。** 按 Topic、Consumer Group 和队列查看积压，记录最老消息等待时间。队列级客户端可以用 `consumerProgress` 查看进度。
-
-   ```bash
-   sh bin/mqadmin consumerProgress -n 127.0.0.1:9876 -g order-consumer
-   ```
-
-2. **区分待拉取与已交付未确认。** 在支持相应指标的 5.x 部署中，同时看 Ready 和 Inflight。Ready 持续升高时检查实例、路由和拉取能力。Inflight 持续升高时检查本地等待、业务耗时与确认结果。
-3. **对照入队、成功确认与重试速率。** 确认积压来自流量峰值、失败重试还是消费速度下降。单个队列积压时检查路由是否集中，顺序消息还要检查前序事件。
-4. **检查下游和 Broker。** 对照数据库连接数、慢查询、外部接口耗时，以及 Broker 的磁盘空间、IO、网络和副本状态。
-
-[RocketMQ 管理命令](https://rocketmq.apache.org/docs/deploymentOperations/02admintool/) · [RocketMQ 监控指标](https://rocketmq.apache.org/docs/observability/01metrics/)
+1. 排查消费者是否宕机
+2. 判断消费逻辑是否有误
+3. 看下游服务是否是慢请求，比如 mysql 慢查询，循环 执行 sql,redis 大 key 执行
+4. 看当前消费者数是否<队列数
 
 ## 解决方案（按场景选）
 
