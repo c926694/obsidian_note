@@ -4,7 +4,7 @@
 
 ### 1.1 系统整体架构
 
-RCS（Robot Control System）基于 `go-zero` 构建多服务后端体系，按业务边界划分为网关聚合层、业务域 gRPC 服务层、调度执行与协议适配层、数据与中间件层。各业务服务通过 `Nacos` 注册发现，内部调用走 `gRPC`，设备接入层通过 `MQTT` 与物理车辆或仿真车队通信，并通过 HTTP 回调与同步接口和外部 FMS 协同。
+RCS（Robot Control System）基于 `go-zero` 构建，实际运行由 6 个核心服务组成：统一网关 `rcs-gateway`、4 个注册到 `Nacos` 的业务与协议 gRPC 服务（`rcs-agv`、`rcs-map`、`rcs-orchestrator`、`rcs-vda`），以及后台调度执行内核 `rcs-dispatch`。各服务共享 PostgreSQL 业务库与 Redis 分布式锁/缓存层，`rcs-vda` 通过 `MQTT` 接入多品牌车端设备，多个服务按领域职责与外部 FMS 系统完成 HTTP 回调和状态同步。
 
 ```mermaid
 flowchart TB
@@ -22,23 +22,20 @@ flowchart TB
         Nacos["Nacos 服务注册与发现 (8849)"]
     end
 
-    subgraph Domain["业务域 gRPC 微服务层"]
+    subgraph Domain["业务域 gRPC 服务层"]
         Orch["rcs-orchestrator (9096) 场景编排与任务组"]
-        Task["rcs-task (9091) 任务与事件"]
         Map["rcs-map (9095) 地图拓扑与库位"]
-        Agv["rcs-agv (9094) 车辆与载具档案"]
-        Doc["rcs-document (9092) 文档服务"]
-        Audit["rcs-audit (9093) 审计日志"]
+        Agv["rcs-agv (9094) 车辆载具与告警字典"]
     end
 
-    subgraph Core["调度执行与设备协议层"]
-        Dispatch["rcs-dispatch 调度内核 (无对外端口)"]
+    subgraph Core["调度执行与协议接入层"]
+        Dispatch["rcs-dispatch 调度执行内核 (本机观测口 19110)"]
         Vda["rcs-vda (9097) 多品牌协议接入"]
     end
 
     subgraph Infra["数据与中间件层"]
         PG["PostgreSQL 业务库与事件台账"]
-        Redis["Redis 分布式锁与状态快照"]
+        Redis["Redis 分布式锁 / 状态快照 / 变量池"]
         Broker["MQTT Broker (1883)"]
     end
 
@@ -50,25 +47,31 @@ flowchart TB
     FMS --> GW
     Third --> GW
 
-    GW --> Nacos
-    GW --> Orch
-    GW --> Task
-    GW --> Map
-    GW --> Agv
-    GW --> Doc
-    GW --> Audit
-    GW --> Vda
+    GW -.->|"服务发现"| Nacos
+    GW -->|"gRPC"| Orch
+    GW -->|"gRPC"| Map
+    GW -->|"gRPC"| Agv
+    GW -->|"gRPC"| Vda
+    GW -->|"同机只读白名单代理 boardproxy"| Dispatch
+    GW -->|"配置表与主数据读取"| PG
+
+    Orch -->|"gRPC 点位引用校验"| Map
+    Agv -->|"gRPC 地图引用校验"| Map
 
     Orch --> PG
-    Task --> PG
+    Orch <-->|"任务组变量池"| Redis
     Map --> PG
-    Map --> Redis
+    Map <-->|"地图并发编辑锁"| Redis
     Agv --> PG
 
     Dispatch --> PG
-    Dispatch --> Redis
+    Dispatch <-->|"租约锁 / 网格锁 / 变量池 / 车态快照"| Redis
     Dispatch -->|"gRPC 下发指令与读态"| Vda
-    Dispatch -->|"HTTP 事件回调与库位同步"| FMS
+    Dispatch -->|"HTTP 事件回调与载具库位同步"| FMS
+
+    Map -->|"HTTP 站点校验与库位同步"| FMS
+    Agv -->|"HTTP 载具只读投影"| FMS
+    Vda -->|"HTTP 货架基础信息同步"| FMS
 
     Vda --> PG
     Vda --> Redis
@@ -76,40 +79,38 @@ flowchart TB
     Broker <--> Robots
 ```
 
-### 1.2 微服务模块与端口划分
+### 1.2 实际运行服务与端口划分
 
 | 服务名称 | 源码目录 | 二进制名 | 监听端口 | 核心职责 |
 |---|---|---|---|---|
-| `gateway` | `gateway-api/` | `rcs-gateway` | `8110` | 唯一对外 HTTP 入口，聚合各业务域路由、鉴权、静态快照与 CORS 处理，发现上游服务 |
-| `orchestrator` | `rpc/orchestrator` | `rcs-orchestrator` | `9096` | 业务场景模板解析、任务组编排、子任务生成、暂停与重试控制、第三方 HTTP 节点管理 |
-| `task` | `rpc/task` | `rcs-task` | `9091` | 子任务生命周期读写、请求幂等查询与任务事件记录 |
-| `map` | `rpc/mapx` | `rcs-map` | `9095` | 地图快照与版本管理、点位与货架库位模型、地图并发编辑会话锁 |
-| `agv` | `rpc/agv` | `rcs-agv` | `9094` | 车辆与设备主数据、载具档案与出入库绑定、多品牌告警字典与状态字典 |
-| `document` | `rpc/document` | `rcs-document` | `9092` | 业务文档与配置附件管理 |
-| `audit` | `rpc/audit` | `rcs-audit` | `9093` | 操作审计记录与迁移追踪 |
-| `vda` | `rpc/vda` | `rcs-vda` | `9097` | VDA5050 over MQTT 多品牌接入，管理车辆连接状态快照、指令下发、机构动作控制与原始报文日志 |
-| `dispatch` | `rpc/dispatch` | `rcs-dispatch` | 不对外监听 | 后台调度执行内核：任务抢占派发、分布式资源锁、异步机构编排、非阻塞重发、故障自愈与 FMS 对账（内置本机只读观测端口 `19110`） |
-| `simulation` | `rpc/simulation` | `rcs-simulation` | `9099` | 仿真扩展预留服务（独立多车仿真控制台由 `rpc/vda/cmd/agvsim` 提供） |
+| `gateway` | `gateway-api/` | `rcs-gateway` | `8110` | 唯一对外 HTTP 入口，聚合 `agvapi` / `codeapi` / `mapapi` / `orchestratorapi` / `vdaapi` 路由、Bearer Token 全局鉴权、静态文件托管、`/rcs/*` 主数据拉取与限流、`boardproxy` 调度只读代理及优雅自退重启 |
+| `agv` | `rpc/agv` | `rcs-agv` | `9094` | 设备型号、车辆档案、载具类型与载具绑定管理，多品牌告警字典与状态字典维护（同时承接 `codeapi`），调用 `rcs-map` 校验地图引用并向 FMS 推送载具投影 |
+| `map` | `rpc/mapx` | `rcs-map` | `9095` | 地图配置与版本快照、点位与货架库位模型、多品牌地图导入导出与激光底图管理，基于 Redis 提供地图并发编辑会话锁，与 FMS 同步站点和库位快照 |
+| `orchestrator` | `rpc/orchestrator` | `rcs-orchestrator` | `9096` | 业务场景模板、第三方 HTTP 节点配置、机构与运动档案管理，负责任务组（`rcs_task_group`）与子任务（`rcs_task`）的创建、暂停、继续与重试，调用 `rcs-map` 校验点位并在 Redis 写入任务组变量池 |
+| `vda` | `rpc/vda` | `rcs-vda` | `9097` | VDA5050 over MQTT 多品牌协议接入（仙工 / 海康 / 华睿），维护内存与 Redis 车辆实时快照、按品牌解析告警说明、执行机构 DO/DI 动作控制与高频原始报文日志治理 |
+| `dispatch` | `rpc/dispatch` | `rcs-dispatch` | 无对外 gRPC 端口（本机 `127.0.0.1:19110`） | 后台调度执行内核：按周期抢占待下发子任务、管理 Redis Lua 分布式租约锁与批量网格锁、异步执行设备机构动作、运行非阻塞取消重发与故障自愈状态机、维护 FMS 事件台账回调与载具库位异步对账 |
 
 ### 1.3 核心功能描述
 
-1. **业务编排与任务状态管理**
-   - `rcs-orchestrator` 按场景模板展开任务组与有序子任务，持久化到 PostgreSQL 的 `rcs_task_group` 与 `rcs_task`。
-   - 调度侧通过 `AssignAndMarkExecuting` 条件更新抢占待下发子任务，收尾阶段通过 `MarkTaskStatusUnlessTerminal` 终态守卫防止并发取消与正常完成互相覆盖。
-2. **Redis Lua 分布式锁体系**
+1. **统一网关聚合与入口治理（`rcs-gateway`）**
+   - 聚合 4 个后端 gRPC 服务路由，自身通过 Nacos 发现上游实例且不注册自身；支持环境变量直连覆盖端点便于本地联调。
+   - 对受保护业务入口（如 FMS 建任务组 `POST /api/task-groups/*`）施加全局 Bearer Token 校验，对 FMS 载具位置回调入口 `PUT /internal/v1/carriers/:code/location` 施加 `X-Rcs-Service-Token` 内部凭据校验。
+   - 通过 `boardproxy` 仅对白名单只读路径（`/api/dispatch/{tasks,grid-locks,parking,order-messages,task-events}`）转发到同机 `rcs-dispatch` 的 `127.0.0.1:19110`，避免调度观测端口直接对外暴露。
+2. **业务编排与任务状态管理（`rcs-orchestrator` + `rcs-dispatch`）**
+   - `rcs-orchestrator` 统一管理场景模板与任务组生命周期，建组时展开有序子任务并写入 `rcs_task_group`、`rcs_task` 与 Redis 任务组变量池。
+   - `rcs-dispatch` 通过 `AssignAndMarkExecuting` 数据库条件更新抢占待下发子任务，收尾阶段通过 `MarkTaskStatusUnlessTerminal` 终态守卫防止并发取消与正常完成互相覆盖。
+3. **Redis Lua 分布式锁体系（`rcs-dispatch` + `rcs-map`）**
    - `RedisStore` 维护路段级租约锁，值内携带进程标识 `bootID` 与单调令牌序号 `tokenSeq`，续期与释放均在 Lua 脚本内完成身份校验。
    - `RedisGridStore` 维护地图网格批量占用锁，通过 Lua 脚本先全量检查冲突再统一写入。
    - `EditLockModel` 维护地图编辑会话锁，前端轮询锁状态时由后端顺带续期，保存提交前校验会话令牌。
-3. **异步任务编排与非阻塞状态机**
-   - 将单次耗时数十秒的设备机构动作（举升、伸缩、选位）放入独立 `goroutine` 异步执行，通过 `context.WithCancel` 控制超时与取消，并把每步完成进度与 DI 快照持久化到 `rcs_task.action_progress`。
-   - 针对设备端已有旧单冲突与半途断点重规划，采用 `cancelResendState` 非阻塞状态机按调度周期采样停稳后换单重发，全局维护单调递增的 `orderUpdateId` 避免乱序拒单。
-4. **异常分级与任务组自愈**
-   - `classifyPauseReason` 将暂停原因归类为环境类故障（离线、无定位、阻断报警、动作超时、无进展、租约丢失、急停、未接单）与配置数据类故障（配置缺失、数据不完整、外部订单冲突）。
-   - 调度循环周期采集在线状态、运行模式、告警与急停复位信号，对满足全部安全条件的环境类故障自动将子任务重置为待下发、任务组恢复为待执行。
-5. **跨系统最终一致与高吞吐设备观测**
+4. **异步任务编排、非阻塞重发与故障自愈（`rcs-dispatch` + `rcs-vda`）**
+   - 将单次耗时数十秒的设备机构动作放入独立 `goroutine` 异步执行，通过 `context.WithCancel` 控制超时与取消，并把每步完成进度与 DI 快照持久化到 `rcs_task.action_progress`。
+   - 针对设备端旧单冲突与半途断点重规划，采用 `cancelResendState` 非阻塞状态机按调度周期采样停稳后换单重发，全局维护单调递增的 `orderUpdateId` 避免乱序拒单。
+   - `classifyPauseReason` 将暂停原因划分为环境故障与配置数据故障两类，周期校验在线状态、运行模式、告警与急停复位信号，对可恢复任务自动重置重排。
+5. **跨系统最终一致与高吞吐设备观测（`rcs-dispatch` + `rcs-vda`）**
    - `eventSink` 基于任务组与子任务快照幂等推导事件并写入 `rcs_fms_task_event` 台账，利用非阻塞 `channel` 即时唤醒与定时增量水位扫描，实现组内严格保序回调及 1s / 2s / 4s 指数退避重试。
    - 载具库位绑定以 RCS 为唯一权威源，放货更新本地状态后先做短间隔重试推送，失败后由防重入的异步对账协程定期扫描补偿，结合更新时间 CAS 标记同步位点。
-   - `rcs-vda` 在内存与 Redis 维护多品牌车辆状态快照与告警中文映射，对高频上报报文实施主题过滤、采样写入、100 MB 分片轮转与 15 GB 总量上限治理。
+   - `rcs-vda` 在内存与 Redis 维护多品牌车辆状态快照与告警中文映射，通过 500ms 脏标记合批发布 `rcs/vehicles` 频道，并对高频上报报文实施主题过滤、采样写入、100 MB 分片轮转与 15 GB 总量上限治理。
 
 ---
 
@@ -117,11 +118,11 @@ flowchart TB
 
 ### 2.1 Redis Lua 分布式锁体系
 
-RCS 在调度资源控制与地图并发编辑两个场景下共封装了三类 Redis Lua 锁，核心原则是**校验与变更在单次 Lua 脚本中原子执行**，且**续期操作绝不重建已过期或已释放的键**。
+系统在调度资源控制（`rcs-dispatch`）与地图并发编辑（`rcs-map`）两个场景下封装了三类 Redis Lua 锁，核心原则是**校验与变更在单次 Lua 脚本中原子执行**，且**续期操作绝不重建已过期或已释放的键**。
 
 ```mermaid
 flowchart LR
-    subgraph DispatchLock["调度资源租约锁 (RedisStore)"]
+    subgraph DispatchLock["调度资源租约锁 (rcs-dispatch RedisStore)"]
         DKey["Key: prefix:seg:mapCode:segment"]
         DVal["Value: agv/order + 0x1f + bootID-seq + 0x1f + dir"]
         DAcq["acquireScript: 键空或同任务重连 -> SET PX"]
@@ -133,7 +134,7 @@ flowchart LR
         DVal --> DRel
     end
 
-    subgraph GridLock["批量网格原子锁 (RedisGridStore)"]
+    subgraph GridLock["批量网格原子锁 (rcs-dispatch RedisGridStore)"]
         GKey["Hash Key: prefix:grid:mapCode"]
         GField["Field: cellKey -> Value: agv/order + 0x1f + expireMs"]
         GStep1["acquireAllScript 第一阶段: 遍历全部目标格校验未过期且无他车占用"]
@@ -144,7 +145,7 @@ flowchart LR
         GField --> GRel
     end
 
-    subgraph MapLock["地图并发编辑锁 (EditLockModel)"]
+    subgraph MapLock["地图并发编辑锁 (rcs-map EditLockModel)"]
         MKey["Key: prefix:map:edit:mapID"]
         MVal["Value: JSON token + username + name (TTL 5m)"]
         MStatus["GetMapLockStatus: 本会话轮询命中 token -> Lua 顺带续期"]
@@ -158,19 +159,19 @@ flowchart LR
 ```
 
 关键实现细节：
-- **分隔符与前缀隔离**：路段锁采用不可见字符 `\x1f` 分隔 `agv/order`、令牌和方向，匹配续期与释放身份时强制包含结尾分隔符，避免短令牌前缀误匹配长令牌。
-- **进程重启隔离**：`Scheduler` 启动时生成唯一 `bootID`，所有租约令牌格式为 `bootID + 任务号 + tokenSeq`；新进程接管同任务时允许按 `(agv, order)` 覆盖旧令牌，旧进程残留的续期与释放请求因令牌不匹配自动失效。
-- **单键哈希内嵌过期时间**：`RedisGridStore` 将同张地图的所有网格归并到单个 Hash 键内，每个 field 值中自带毫秒级过期时间戳，通过一次 Lua 调用完成多格全量互斥检查与批量写入，避免部分占锁导致的脏状态。
+- **分隔符与前缀隔离**：路段锁使用不可见字符 `\x1f` 分隔 `agv/order`、令牌和方向，匹配续期与释放身份时强制包含结尾分隔符，避免短令牌前缀误匹配长令牌。
+- **进程重启隔离**：`Scheduler` 启动时生成唯一 `bootID`，租约令牌由 `bootID + 任务号 + tokenSeq` 组成；新进程接管同任务时允许按 `(agv, order)` 覆盖旧令牌，旧进程残留的续期与释放请求因令牌不匹配自动失效。
+- **单键哈希内嵌过期时间**：`RedisGridStore` 将同张地图的全部网格归并到单个 Hash 键内，每个 field 值中自带毫秒级过期时间戳，通过单次 Lua 脚本完成全量互斥检查与批量写入，避免部分占锁导致的状态不一致。
 
 ---
 
 ### 2.2 异步任务编排、非阻塞重发与故障自愈架构
 
-调度主循环（`Scheduler`）按固定周期（默认 2 秒）推进所有在途任务。耗时数十秒的设备机构动作与耗时数秒的取消停稳等待全部从主循环剥离，确保单台设备异常不会拖慢全局调度节拍。
+`rcs-dispatch` 主循环（`Scheduler`）按固定周期（默认 2 秒）推进所有在途任务。耗时数十秒的设备机构动作与取消停稳等待全部从主循环剥离，确保单台设备异常不会拖慢全局调度节拍。
 
 ```mermaid
 sequenceDiagram
-    participant Tick as Scheduler 主循环 (2s)
+    participant Tick as rcs-dispatch 主循环 (2s)
     participant PG as PostgreSQL (rcs_task / rcs_dispatch_run)
     participant Mech as 异步执行 goroutine (mechRun)
     participant VDA as rcs-vda (gRPC)
@@ -203,7 +204,7 @@ sequenceDiagram
         Tick->>PG: 6. MarkTaskStatusUnlessTerminal 写入已暂停与 pause_reason
         Tick->>Tick: 7. classifyPauseReason 归类环境故障 vs 配置故障
         Tick->>VDA: 8. 周期采样在线、模式、告警、急停复位信号
-        Tick->>PG: 9. 闸门全通过时自动重置子任务为待下发并恢复任务组
+        Tick->>PG: 9. 校验全部通过时自动重置子任务为待下发并恢复任务组
     end
 ```
 
@@ -211,14 +212,14 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> 待下发: 编排创建任务组与子任务
+    [*] --> 待下发: rcs-orchestrator 创建任务组与子任务
     待下发 --> 执行中: AssignAndMarkExecuting 条件抢占成功
     执行中 --> 已完成: 到位且机构动作完成 (终态守卫)
     执行中 --> 已取消: 外部取消任务 (终态守卫)
     执行中 --> 已暂停: 离线 / 报警 / 动作超时 / 急停 / 数据异常
 
     已暂停 --> 待下发: 环境故障且安全信号全部恢复 (自动自愈)
-    已暂停 --> 待下发: 人工调用 RetryTask 接口重试
+    已暂停 --> 待下发: 人工调用 rcs-orchestrator RetryTask 重试
     已暂停 --> 已取消: 人工取消任务组
 
     已完成 --> [*]
@@ -229,7 +230,7 @@ stateDiagram-v2
 
 ### 2.3 跨系统最终一致：Outbox 事件台账与载具库位对账
 
-RCS 与外部 FMS 之间存在两类强业务关联的数据同步：**任务状态事件回调**与**载具库位绑定投影**。两条链路均不把外部 HTTP 成功作为本地状态变更的前置条件，采用本地持久化优先加异步补偿对账的最终一致架构。
+`rcs-dispatch` 与外部 FMS 之间维护两条强业务关联的数据同步链路：**任务状态事件回调**与**载具库位绑定投影**。两条链路均不把外部 HTTP 成功作为本地状态变更的前置条件，采用本地持久化优先加异步补偿对账的最终一致设计。
 
 ```mermaid
 flowchart TB
@@ -274,15 +275,15 @@ flowchart TB
 ```
 
 关键实现细节：
-- **状态快照推导事件**：状态修改点分散在调度循环、编排取消与重试等多个入口，逐点埋发事件容易遗漏；`projectGroupEvents` 直接按任务组与子任务当前状态推导应当存在的完整事件序列，配合数据库唯一键 `(task_group_code, status, task_code)` 去重，天然幂等且进程重启不丢事件。
+- **状态快照推导事件**：状态修改分散在调度循环、编排取消与重试等多个入口，逐点埋发事件容易遗漏；`projectGroupEvents` 直接按任务组与子任务当前状态推导应当存在的完整事件序列，配合数据库唯一键 `(task_group_code, status, task_code)` 去重，天然幂等且进程重启不丢事件。
 - **严格保序与防阻塞**：同一任务组内每次只投递序号最小的未发送事件，前一条未成功时不跳过发送后续事件；单次节拍通过 `maxDrainRoundsPerTick` 与 `maxEventsPerDrain` 限制处理上限，防止积压事件拖慢调度。
-- **单向权威与防重入隔离**：RCS 直接控制物理搬运，作为载具位置的唯一权威源；FMS 内部投影接口只写不回调 RCS，避免双写环路。异步对账跑在独立 `goroutine` 中，由 `carrierSyncRunning` 互斥标志防止慢响应堆积多个并发对账协程，并以 30 秒 `context.WithTimeout` 隔离网络故障。
+- **单向权威与防重入隔离**：RCS 直接控制物理搬运，作为载具位置的唯一权威源；FMS 内部投影接口只写不回调 RCS，避免双写环路。异步对账运行在独立 `goroutine` 中，由 `carrierSyncRunning` 互斥标志防止慢响应堆积多个并发对账协程，并以 30 秒 `context.WithTimeout` 隔离网络故障。
 
 ---
 
 ### 2.4 MQTT 多品牌设备接入与高频报文日志治理
 
-`rcs-vda` 作为统一协议适配层，屏蔽不同厂商（仙工、海康、华睿等）的主题前缀、告警编码和动作格式差异，向上层提供统一的 gRPC 接口与状态快照。
+`rcs-vda` 作为统一协议适配层，屏蔽仙工、海康、华睿等不同厂商的主题前缀、QoS、连接握手和告警编码差异，向上层提供统一的 gRPC 接口与状态快照。
 
 ```mermaid
 flowchart LR
@@ -317,4 +318,4 @@ flowchart LR
 关键实现细节：
 - **QoS 分级策略**：高频位置与状态报文 `state` 使用 `QoS 0`，偶发丢包由下一秒上报自然覆盖；在线状态 `connection`（带 retain）与下行 `order` / `instantActions` 使用 `QoS 1`，保障在线判定与指令送达。
 - **客户端标识防踢下线**：未配置客户端 ID 时自动生成 `rcs-vda-<hostname>`，避免多实例同名连接被 Broker 互相顶下线。
-- **高频报文磁盘保护**：车端 `state` 每秒上报一条且单条大小可达 6–200 KB（`actionStates` 持续增长），全量写入单日可达十几 GB。`rawLogger` 默认只记录 `order` 与 `instantActions`，`state` 通过 `stateEveryN` 抽样写入；单文件超过 100 MB 自动轮转为 `.1/.2`，并结合目录总占用 15 GB 上限与周期清理策略防止磁盘写满。
+- **高频报文磁盘保护**：车端 `state` 每秒上报一条且单条大小可达 6–200 KB（`actionStates` 持续增长），全量写入单日可达数十 GB。`rawLogger` 默认只记录 `order` 与 `instantActions`，`state` 通过 `stateEveryN` 抽样写入；单文件超过 100 MB 自动轮转为 `.1/.2`，并结合目录总占用 15 GB 上限与周期清理策略防止磁盘写满。
