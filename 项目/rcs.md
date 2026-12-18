@@ -4,7 +4,7 @@
 
 ### 1.1 系统整体架构
 
-RCS（Robot Control System）基于 `go-zero` 构建，实际运行由 6 个核心服务组成：统一网关 `rcs-gateway`、4 个注册到 `Nacos` 的业务与协议 gRPC 服务（`rcs-agv`、`rcs-map`、`rcs-orchestrator`、`rcs-vda`），以及事件驱动调度执行内核 `rcs-dispatch`。任务生命周期通过 `Redis Stream` 与 `gRPC` 增量状态流驱动，各服务共享 PostgreSQL 业务库与 Redis 分布式锁/缓存层，`rcs-vda` 通过 `MQTT` 接入多品牌车端设备，并与外部 FMS 完成回调和状态同步。
+RCS（Robot Control System）基于 `go-zero` 构建，实际运行由 6 个核心服务组成：统一网关 `rcs-gateway`、4 个注册到 `Nacos` 的业务与协议 gRPC 服务（`rcs-agv`、`rcs-map`、`rcs-orchestrator`、`rcs-vda`），以及事件驱动调度执行内核 `rcs-dispatch`。
 
 ```mermaid
 flowchart TD
@@ -54,6 +54,13 @@ flowchart TD
     Vda <--> Broker <--> Robots
 ```
 
+**整体流转讲解（一条搬运任务怎么跑通全系统）：**
+1. **入口接入**：前端门户、FMS 或第三方系统只访问唯一入口 `rcs-gateway`（8110 端口）。网关通过 `Nacos` 找到后端 4 个 gRPC 服务地址，并统一做 Bearer Token 校验、内部令牌校验和跨域处理。
+2. **建组与数据校验**：FMS 发起搬运请求后，网关把请求转给 `rcs-orchestrator`（9096）。编排服务根据场景模板展开任务组和有序子任务，顺带调 `rcs-map` 校验点位是否合法，然后写入 PostgreSQL，并往 `Redis Stream` 写一条 `GROUP_CREATED` 事件通知调度内核。
+3. **事件驱动执行**：后台的 `rcs-dispatch` 收到事件后立即唤醒，抢占任务组里第一条待执行子任务，通过 `Redis Lua` 申请资源锁，再经 gRPC 调用 `rcs-vda`（9097）向车端下发指令。
+4. **车端通信与实时反馈**：`rcs-vda` 通过 `MQTT Broker` 把指令发给物理车辆或 `agvsim` 仿真车，同时持续接收车辆上报的 `state` 和 `connection` 报文。`rcs-vda` 过滤掉重复心跳，把有效变化通过 gRPC 流实时推回 `rcs-dispatch`，驱动下一段执行。
+5. **外部同步与监控**：任务状态推进后，`rcs-dispatch` 通过 Outbox 事件台账按顺序回调 FMS，并把载具库位变化异步同步给 FMS；前端看板查队列、锁格和心跳状态时，由网关的 `boardproxy` 白名单代理转发到本机 `rcs-dispatch`（19110），调度进程不直接对外暴露端口。
+
 ### 1.2 实际运行服务与端口划分
 
 | 服务名称 | 源码目录 | 二进制名 | 监听端口 | 核心职责 |
@@ -65,34 +72,11 @@ flowchart TD
 | `vda` | `rpc/vda` | `rcs-vda` | `9097` | VDA5050 over MQTT 多品牌协议接入（仙工 / 海康 / 华睿），在协议层过滤冗余心跳并通过 `gRPC Server Streaming` 推送增量状态，维护告警中文映射、执行机构动作控制与高频原始报文日志治理 |
 | `dispatch` | `rpc/dispatch` | `rcs-dispatch` | 无对外 gRPC 端口（本机 `127.0.0.1:19110`） | 事件驱动调度执行内核：消费 `Redis Stream` 与 `gRPC` 增量状态流，以单车 Actor 协程与集中资源仲裁推进任务，结合 Redis 租约选主、单事务收尾（`SettleTaskTx`）、乐观锁 `version`、故障自愈、Outbox 保序回调、CAS 载具对账及 `/healthz` 心跳探针 |
 
-### 1.3 核心功能描述
-
-1. **事件驱动任务执行引擎与高可用（`common/taskevent` + `common/vdastream` + `rcs-dispatch`）**
-   - `rcs-orchestrator` 在建组、继续、重试、取消提交后向 `Redis Stream`（`<prefix>:stream:task_events`）写入事件，`rcs-dispatch` 通过 Consumer Group 阻塞读取（`XREADGROUP BLOCK`）、手动确认（`XACK`）及超时未确认认领（`XAUTOCLAIM`）实时响应。
-   - `rcs-vda` 通过 `SubscribeDelta` 过滤纯心跳上报，仅在节点序号、行驶态、报警、动作状态或位移达到阈值（50mm）时经 `vdastream` 原生 Protobuf gRPC 流推送给 `rcs-dispatch`。
-   - `rcs-dispatch` 采用单车状态机 `goroutine`（`ActorHub`）顺序消费单车事件，由 `TrafficCoordinator` 集中处理跨车锁仲裁，由 `ExecutorRegistry` 适配多通道执行器；入口通过 `leader.Elector` 的 Redis 租约实现主备选主与崩溃重建，并暴露 `/healthz` 心跳探针。
-2. **PostgreSQL 单事务收尾与乐观锁（`rcs-dispatch`）**
-   - `rcs_task` 与 `rcs_task_group` 维护 `version` 乐观锁版本号，每次状态跃迁递增 `version`。
-   - `SettleTaskTx` 在同一 PostgreSQL 事务内原子提交 `rcs_dispatch_run` 终态、`rcs_task` 终态守卫更新、暂停原因与排队名额释放、`rcs_task_group` 状态推进与终态车辆解锁以及事务性 Outbox 事件写入；提交后若任务组仍有下一段待执行，通过 `Kick()` 立即唤醒推进。
-3. **Redis Lua 分布式锁体系（`rcs-dispatch` + `rcs-map`）**
-   - `RedisStore` 维护路段级租约锁，值内携带进程标识 `bootID` 与单调令牌序号 `tokenSeq`，续期与释放均在 Lua 脚本内完成身份校验。
-   - `RedisGridStore` 维护地图网格批量占用锁，通过 Lua 脚本先全量检查冲突再统一写入。
-   - `EditLockModel` 维护地图编辑会话锁，前端轮询锁状态时由后端顺带续期，保存提交前校验会话令牌。
-4. **长耗时异步动作编排与异常分级自愈（`rcs-dispatch` + `rcs-vda`）**
-   - 耗时数十秒的设备机构动作由独立 `goroutine`（`mechRun`）配合 `context.WithCancel` 异步执行，完成时立即触发 `Kick()` 唤醒，并持久化每步进度与 DI 快照。
-   - 维护全局单调递增的 `orderUpdateId` 与非阻塞停稳重发状态机（`cancelResendState`）；异常按环境故障与配置数据故障分级，周期校验安全信号对可恢复任务自动重置重排。
-5. **事务性 Outbox 台账、CAS 载具对账与高频日志治理**
-   - `eventSink` 基于唯一去重键台账实现向 FMS 的组内严格保序回调与 1s / 2s / 4s 指数退避重试。
-   - 载具库位同步复用连接池 HTTP 客户端，异步对账回写同步位点时通过 `MarkCarrierFMSSyncedCAS` 校验 `bound_at` 防止并发新变更被覆盖。
-   - `rawLogger` 针对高频车端报文执行按主题过滤、抽样写入、100 MB 分片轮转与 15 GB 总量上限控制。
-
 ---
 
-## 2. 核心功能具体实现架构图
+## 2. 核心功能具体实现架构图与讲解
 
 ### 2.1 事件驱动任务执行引擎与主备高可用
-
-主链路取消定时扫表依赖，由 `Redis Stream` 任务事件、`gRPC` 车端增量状态流与段间 `Kick()` 内部事件共同驱动；低频看门狗定时器仅处理超时回收与状态巡检。
 
 ```mermaid
 flowchart TD
@@ -133,11 +117,25 @@ flowchart TD
     Kick --> Health
 ```
 
+**详细讲解（按 4 层从上往下看）：**
+
+- **主备选主（`rpc/dispatch/internal/leader/elector.go`）**：
+  进程启动时先用 `SET rcs:dispatch:leader <bootID> NX PX 15000` 抢占 Redis 租约。只有拿到租约的实例才成为主节点，先执行 `recoverRuns` 从 PostgreSQL 恢复重启前未跑完的在途任务，再启动整个调度内核；后台每 5 秒跑一次 Lua 续期脚本确认租约仍属于自己。备节点处于待命状态，主节点宕机后 15 秒内自动抢占租约接管。
+- **第 1–2 层：事件源与传输层（`common/taskevent`、`common/vdastream`）**：
+  以前靠每 2 秒定时查数据库拉任务，建组、取消或段间衔接都要白白等 1–2 秒。现在分为两条实时事件通道：
+  1. **任务控制事件走 Redis Stream**：`rcs-orchestrator` 在数据库写入成功后执行 `XADD` 发布 `GROUP_CREATED` / `GROUP_CONTINUED` / `GROUP_CANCELLED` / `TASK_RETRIED`。`rcs-dispatch` 用 Consumer Group 阻塞读取（`XREADGROUP BLOCK`），处理完手动 `XACK`。如果进程崩溃导致消息没来得及 `XACK`，重启或切主后 `XAUTOCLAIM` 会自动认领超时 Pending 消息，保证消息不丢。
+  2. **车端状态事件走 gRPC Server Streaming**：`rcs-vda` 收到车辆 MQTT 报文后先做变化过滤，只有关键状态变动才通过 `WatchStates` 推送给 `rcs-dispatch`，省去高频轮询。
+- **第 3 层：事件驱动内核（`actor.go`、`executor.go`、`coordinator.go`、`event_loop.go`）**：
+  1. `loopTaskStream` 和 `loopVdaStateStream` 收到事件后，按车号丢进 `ActorHub`。每台车都有自己独立的 `goroutine` 和专属缓冲 `channel`，本车的车端上报、外部取消指令全部按顺序处理，一台车卡住不会阻塞别的车。
+  2. 需要派发新任务或推进下一段时，往容量为 1 的 `kickCh` 塞入信号，主循环立刻唤醒执行；定时器只作低频看门狗（处理超时和异常巡检）。
+  3. 具体发单走可插拔的 `ExecutorRegistry`（按任务类型自动匹配第三方 RCS、原地机构动作或 VDA 车辆移动执行器）；需要占用共享路段或网格时，统一经 `TrafficCoordinator` 操作 Redis Lua 锁。
+- **第 4 层：单事务提交与心跳探针（`settle_tx.go`、`gridlock_http.go`）**：
+  1. 子任务收尾走 `SettleTaskTx`，把在途表终态、子任务状态与乐观锁 `version + 1`、任务组推进、终态车辆解锁以及 Outbox 事件写进**同一个 PostgreSQL 事务**，崩溃要么全成、要么全回滚，不会出现“子任务完了但组还卡在执行中”的半截数据。
+  2. 事务提交后如果任务组还有下一段，直接调 `Kick()` 毫秒级拉起下一段；同时主循环每次完成推进都会刷新 `lastTickUnix`，`/healthz` 探针发现超时无心跳就返回 `503`，触发容器自动重启。
+
 ---
 
 ### 2.2 Redis Lua 分布式锁体系
-
-系统在调度资源控制（`rcs-dispatch`）与地图并发编辑（`rcs-map`）场景下封装了三类 Redis Lua 锁，核心原则是**校验与变更在单次 Lua 脚本中原子执行**，且**续期操作绝不重建已过期或已释放的键**。
 
 ```mermaid
 flowchart TD
@@ -171,6 +169,19 @@ flowchart TD
     Root --> GKey
     Root --> MKey
 ```
+
+**详细讲解（三把锁分别解决什么问题）：**
+
+1. **路段租约锁（`rpc/dispatch/internal/traffic/redis.go`）**：
+   - **存什么**：键是 `<prefix>:seg:<地图>:<路段>`，值用不可见字符 `\x1f` 拼出 `车号/订单号 + bootID-序号 + 方向`。
+   - **为什么加 `bootID` 和版本号**：进程重启后如果旧进程有延迟到达的续期或释放请求，令牌对不上会被 Lua 脚本直接拒绝；同时匹配前缀带结尾分隔符 `\x1f`，防止令牌 `"1"` 误匹配 `"10"`。
+   - **为什么续期和加锁写成两个脚本**：`acquireScript` 在键不存在时会新建锁；`renewScript` 只在键仍存在且值属于自己时才 `PEXPIRE`。如果混用，先驶出的车可能会把刚释放的锁又重新建回来，导致后车永远拿不到锁。
+2. **批量网格原子锁（`rpc/dispatch/internal/traffic/redis_grid.go`）**：
+   - **解决什么问题**：一台车在地图上同时覆盖多个网格，如果逐个加锁，占到一半失败就容易留下残余锁或与别车部分重叠。
+   - **怎么做**：把同一张图的所有网格放进一个 Redis Hash 键，每个 field 的值里自带毫秒级过期时间戳。`acquireAllScript` 分两步在单次 Lua 执行内完成：先遍历全部目标网格，只要有一格未过期且被他车占用就立刻返回 `0`（一格都不占）；全部空闲才统一 `HSET` 写入，保证全成或全败。
+3. **地图并发编辑锁（`rpc/mapx/internal/model/editlock.go`）**：
+   - **解决什么问题**：防止两个运维人员同时编辑并保存同一张地图，互相覆盖拓扑。
+   - **怎么做**：进入编辑时分配随机 UUID `token` 写入 Redis（TTL 5 分钟）。前端定时轮询 `GetMapLockStatus` 查看锁状态时，后端通过 Lua 脚本校验 `token` 一致后顺带把锁延长 5 分钟，省去单独的心跳接口；最终点击保存时再次校验请求头 `X-Map-Lock-Token` 与当前锁一致才允许写库。
 
 ---
 
@@ -206,9 +217,19 @@ sequenceDiagram
     Engine->>Engine: 7. 释放 Redis 租约并 Kick() 派发下一段
 ```
 
+**详细讲解（按编号 1 → 7 走一遍执行过程）：**
+
+1. **步骤 1–3（抢单与下发）**：收到 `GROUP_CREATED` 事件后，`rcs-dispatch` 用条件更新 `AssignAndMarkExecuting`（`WHERE id = $3 AND status = '待下发'` 并递增 `version`）安全抢占任务，然后给 `rcs-vda` 发单。调度器维护全局单调递增的 `orderUpdateId`，防止发出小于等于历史序号的订单被车端协议拒收。
+2. **步骤 4（长耗时动作异步化，`mechanism.go` / `moving.go`）**：叉车举升、伸叉等动作一套下来要几十秒，放进调度主循环同步等待会把全车队都卡住。调度器起一条独立 `goroutine`（`mechRun`）并用 `context.WithCancel` 管理超时和取消；每完成一步就往 `rcs_task.action_progress` 写一次进度和当时车端 DI 电平快照（方便异常恢复时核对机构停在哪），全部做完后立刻调用 `Kick()` 唤醒主循环推进，不需要干等下一次巡检。
+3. **步骤 5（非阻塞停稳重发，`cancelresend.go`）**：如果车端报旧单冲突或半途请求新路线（`newBaseRequest`），先发一条 `cancelOrder` 取消旧单，把任务挂入 `cancelResendState` 状态机，**不原地阻塞等车停**。后续收到车辆增量状态时采样位置，连续两次位移小于 50mm 且 `driving=false` 就确认已停稳，递增 `orderSeq` 从前向最近节点重新发单（保证车辆只前进不倒退）。
+4. **故障分级自愈（`recovery.go`）**：任务异常暂停时，`classifyPauseReason` 把原因分成两类——环境类（离线、无定位、报警、动作超时、急停复位后可继续）与配置数据类（配置缺失、数据不完整、外部订单冲突，必须人工处理）。恢复循环校验在线、自动模式、无阻断报警、急停已复位后，自动把环境类暂停任务重置为 `待下发` 重新调度。
+5. **步骤 6–7（原子收尾与无缝接力）**：任务结束后先调 `SettleTaskTx` 在单事务内提交全部数据库变更，提交成功再释放 Redis 租约；如果同组还有下一段子任务，马上 `Kick()` 触发下一段派发。
+
 ---
 
 ### 2.4 跨系统最终一致与 MQTT 高频日志治理
+
+#### 跨系统最终一致（RCS 与 FMS 双链路同步）
 
 ```mermaid
 flowchart TD
@@ -234,6 +255,16 @@ flowchart TD
     Change --> C1
 ```
 
+**详细讲解：**
+- **链路 A：任务事件回调（`rpc/dispatch/internal/sched/events.go`）**
+  - **怎么防漏和防重**：任务状态变化分散在派单、取消、重试、收尾等多个地方，逐点发 HTTP 很容易漏发或发重。系统改为把所有应发事件写入 PostgreSQL 台账表 `rcs_fms_task_event`，表上建了唯一去重键 `(task_group_code, status, task_code, detail_key)`，重复写入自动忽略，进程重启也不会丢事件。
+  - **怎么保证顺序**：同一个任务组的事件按 `sequence` 递增编号，投递查询只取每组序号最小的未送达记录——前一条还在重试时，同组后面的事件绝不插队。失败按 1 秒、2 秒、4 秒指数退避重试。
+- **链路 B：载具库位同步（`rpc/dispatch/internal/sched/fms_carrier_storage.go`）**
+  - **谁是权威源**：物理搬运由 RCS 执行，因此 RCS 是载具位置的唯一权威源，FMS 只保存只读投影。放货更新本地库位后复用连接池尝试即时推送；如果 FMS 暂时不可达，**绝不回滚本地已经完成的搬运状态**，交给独立对账协程（带 `carrierSyncRunning` 防重入互斥和 30 秒超时）定期补推。
+  - **为什么回写同步位点要用 CAS**：假设协程拉到一条旧绑定去推 FMS，HTTP 耗时 2 秒期间这只载具又被搬到了新库位（`bound_at` 变新了）。如果直接按 `carrier_code` 标记已同步，就会把新位置误标成已同步。用 `MarkCarrierFMSSyncedCAS` 加上 `WHERE carrier_code = $1 AND bound_at = $2`，一旦期间有新变更，更新行数为 0，下一轮对账会自动把最新位置推给 FMS。
+
+#### MQTT 多品牌设备接入与高频日志治理
+
 ```mermaid
 flowchart TD
     Car["多品牌车端设备 (仙工 / 海康 / 华睿)"]
@@ -249,3 +280,8 @@ flowchart TD
     Sub --> Snap
     Sub --> Raw
 ```
+
+**详细讲解：**
+- **多品牌适配与 QoS 分级（`rpc/vda/internal/mqtt/topics.go`）**：不同厂商（仙工、海康、华睿）的 MQTT 主题前三段和告警编码各不相同。`Subscriber` 启动时按车辆档案加载各品牌前缀路由，收到报文后统一解析成内部毫米坐标和中文告警说明；高频 `state` 用 `QoS 0`（偶发丢一帧下一秒就覆盖），在线心跳 `connection` 与下行 `order` 用 `QoS 1` 保证送达。
+- **协议层变化过滤（`rpc/vda/internal/mqtt/delta.go`）**：车辆静止待命时每秒也会发一条几乎一模一样的 `state` 报文。`stateChanged` 比对前后两帧，滤除纯心跳和小于 50mm 的定位抖动，只把真正有变化的增量帧经 `WatchStates` 推给 `rcs-dispatch`。
+- **高频原始报文磁盘治理（`rpc/vda/internal/mqtt/rawlog.go`）**：车端 `state` 每秒一条且单条可达 6–200 KB，全量写文件一天能吃掉几十 GB 磁盘。`rawLogger` 默认只记录低频关键指令 `order` 和 `instantActions`，`state` 通过 `stateEveryN` 抽样写入；按「车号 + 日期」分文件，单文件超过 100 MB 自动轮转，目录总占用限制在 15 GB 以内并定期清理旧文件，避免把服务器磁盘写满。
