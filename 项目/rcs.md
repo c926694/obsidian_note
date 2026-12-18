@@ -23,7 +23,7 @@ flowchart TD
 
     subgraph Infra["数据与中间件"]
         PG["PostgreSQL"]
-        Redis["Redis (Stream / 选主 / Lua锁)"]
+        Redis["Redis (Stream / Lua锁 / 状态快照)"]
         Broker["MQTT Broker (1883)"]
     end
 
@@ -47,7 +47,7 @@ flowchart TD
     Agv --> PG
 
     Dispatch --> PG
-    Dispatch <-->|"消费 / 选主 / 锁"| Redis
+    Dispatch <-->|"消费 / Lua锁 / 快照"| Redis
     Dispatch <-->|"gRPC 指令与增量流"| Vda
     Dispatch -->|"回调与对账"| Client
 
@@ -70,17 +70,17 @@ flowchart TD
 | `map` | `rpc/mapx` | `rcs-map` | `9095` | 地图配置与版本快照、点位与货架库位模型、多品牌地图导入导出与激光底图管理，基于 Redis 提供地图并发编辑会话锁，与 FMS 同步站点和库位快照 |
 | `orchestrator` | `rpc/orchestrator` | `rcs-orchestrator` | `9096` | 业务场景模板、第三方节点配置、机构与运动档案管理，负责任务组（`rcs_task_group`）与子任务（`rcs_task`）的创建、暂停、继续与重试，提交后向 `Redis Stream` 发布任务生命周期事件 |
 | `vda` | `rpc/vda` | `rcs-vda` | `9097` | VDA5050 over MQTT 多品牌协议接入（仙工 / 海康 / 华睿），在协议层过滤冗余心跳并通过 `gRPC Server Streaming` 推送增量状态，维护告警中文映射、执行机构动作控制与高频原始报文日志治理 |
-| `dispatch` | `rpc/dispatch` | `rcs-dispatch` | 无对外 gRPC 端口（本机 `127.0.0.1:19110`） | 事件驱动调度执行内核：消费 `Redis Stream` 与 `gRPC` 增量状态流，以单车 Actor 协程与集中资源仲裁推进任务，结合 Redis 租约选主、单事务收尾（`SettleTaskTx`）、乐观锁 `version`、故障自愈、Outbox 保序回调、CAS 载具对账及 `/healthz` 心跳探针 |
+| `dispatch` | `rpc/dispatch` | `rcs-dispatch` | 无对外 gRPC 端口（本机 `127.0.0.1:19110`） | 事件驱动调度执行内核：消费 `Redis Stream` 与 `gRPC` 增量状态流，以单车 Actor 协程与集中资源仲裁推进任务，结合单事务收尾（`SettleTaskTx`）、乐观锁 `version`、启动状态重建（`recoverRuns`）、优雅停机、故障自愈、Outbox 保序回调、CAS 载具对账及 `/healthz` 心跳探针 |
 
 ---
 
 ## 2. 核心功能具体实现架构图与讲解
 
-### 2.1 事件驱动任务执行引擎与主备高可用
+### 2.1 事件驱动任务执行引擎与崩溃恢复
 
 ```mermaid
 flowchart TD
-    Lease["leader.Elector 选主: SET NX PX 15s + Lua 5s 续期"]
+    Boot["启动 recoverRuns: 从 PG 与车端快照重建在途态"]
 
     subgraph Producers["1. 上游事件源"]
         Orch["rcs-orchestrator 建组 / 取消 / 继续 / 重试"]
@@ -102,10 +102,10 @@ flowchart TD
 
     subgraph Commit["4. 原子提交与存活观测"]
         Tx["SettleTaskTx 单事务提交 + version 乐观锁 + Outbox"]
-        Health["/healthz 心跳探针 (19110)"]
+        Health["/healthz 心跳探针 (19110) + 优雅停机"]
     end
 
-    Lease -->|"获租约后 recoverRuns 启动"| Engine
+    Boot --> Engine
     Orch -->|"XADD"| Stream
     Vda -->|"stateChanged"| GrpcStream
     Stream --> Consumer
@@ -119,11 +119,11 @@ flowchart TD
 
 **详细讲解（按 4 层从上往下看）：**
 
-- **主备选主（`rpc/dispatch/internal/leader/elector.go`）**：
-  进程启动时先用 `SET rcs:dispatch:leader <bootID> NX PX 15000` 抢占 Redis 租约。只有拿到租约的实例才成为主节点，先执行 `recoverRuns` 从 PostgreSQL 恢复重启前未跑完的在途任务，再启动整个调度内核；后台每 5 秒跑一次 Lua 续期脚本确认租约仍属于自己。备节点处于待命状态，主节点宕机后 15 秒内自动抢占租约接管。
+- **启动状态重建（`scheduler.go` 的 `recoverRuns`）**：
+  进程启动时先读取 PostgreSQL `rcs_dispatch_run` 中未结束的在途记录并结合车端实时位置重建内存态与路段租约；发版或重启收到退出信号时执行优雅停机，等待当前一轮推进写库完成后再退出，保证在途任务无损衔接。
 - **第 1–2 层：事件源与传输层（`common/taskevent`、`common/vdastream`）**：
   以前靠每 2 秒定时查数据库拉任务，建组、取消或段间衔接都要白白等 1–2 秒。现在分为两条实时事件通道：
-  1. **任务控制事件走 Redis Stream**：`rcs-orchestrator` 在数据库写入成功后执行 `XADD` 发布 `GROUP_CREATED` / `GROUP_CONTINUED` / `GROUP_CANCELLED` / `TASK_RETRIED`。`rcs-dispatch` 用 Consumer Group 阻塞读取（`XREADGROUP BLOCK`），处理完手动 `XACK`。如果进程崩溃导致消息没来得及 `XACK`，重启或切主后 `XAUTOCLAIM` 会自动认领超时 Pending 消息，保证消息不丢。
+  1. **任务控制事件走 Redis Stream**：`rcs-orchestrator` 在数据库写入成功后执行 `XADD` 发布 `GROUP_CREATED` / `GROUP_CONTINUED` / `GROUP_CANCELLED` / `TASK_RETRIED`。`rcs-dispatch` 用 Consumer Group 阻塞读取（`XREADGROUP BLOCK`），处理完手动 `XACK`。如果进程崩溃导致消息没来得及 `XACK`，重启后 `XAUTOCLAIM` 会自动认领超时 Pending 消息，保证消息不丢。
   2. **车端状态事件走 gRPC Server Streaming**：`rcs-vda` 收到车辆 MQTT 报文后先做变化过滤，只有关键状态变动才通过 `WatchStates` 推送给 `rcs-dispatch`，省去高频轮询。
 - **第 3 层：事件驱动内核（`actor.go`、`executor.go`、`coordinator.go`、`event_loop.go`）**：
   1. `loopTaskStream` 和 `loopVdaStateStream` 收到事件后，按车号丢进 `ActorHub`。每台车都有自己独立的 `goroutine` 和专属缓冲 `channel`，本车的车端上报、外部取消指令全部按顺序处理，一台车卡住不会阻塞别的车。
