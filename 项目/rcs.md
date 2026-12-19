@@ -1,281 +1,224 @@
-# RCS 移动机器人调度控制系统架构与核心功能详解
+# RCS 调度架构详解｜一单托盘入库如何执行与恢复
 
-## 1. 整体架构与微服务划分
+> **先看 T-03。** 叉车载着托盘驶向货架，举升先完成了，能直接放货吗？不能。调度还要确认车辆到位。反过来，车已经到了，举升仍在执行，也不能把转运步骤记成完成。理解这两个条件，就能把任务编排、车端反馈、并行执行和异常恢复串起来。
 
-### 1.1 系统整体架构
+## 1. 一张入库单，在系统里是什么
 
-RCS（Robot Control System）基于 `go-zero` 构建，实际运行包含 6 个核心服务：统一网关 `rcs-gateway`、4 个注册到 `Nacos` 的业务与协议 gRPC 服务（`rcs-agv`、`rcs-map`、`rcs-orchestrator`、`rcs-vda`），以及事件驱动调度内核 `rcs-dispatch`。
+以产线接驳口 `IN-01` 的托盘 `CAR-88` 入库至高位货架 `A-01-L2` 为例。编号用于讲解。上游 FMS 提出搬运需求，编排服务根据场景模板建立任务组 `TG-001`，同时把四个步骤都写进 PostgreSQL。
 
-```mermaid
-flowchart TD
-    Client["前端门户 / FMS / 第三方系统"]
-    GW["rcs-gateway (8110)"]
-    Nacos["Nacos 服务发现 (8849)"]
+| 顺序 | 子任务 | 叉车做什么 | 调度在等什么 |
+|---|---|---|---|
+| 1 | T-01 | 空车前往接驳口 | 确认车辆到点 |
+| 2 | T-02 | 伸叉、取托盘 | 机构动作及配置要求的到位信号 |
+| 3 | T-03 | 载货转运，允许时与举升并行 | 车辆到达接近点且机构动作成功 |
+| 4 | T-04 | 放货、缩叉 | 放货步骤完成，更新载具位置并同步 FMS |
 
-    subgraph Services["核心微服务"]
-        Orch["rcs-orchestrator (9096)"]
-        Map["rcs-map (9095)"]
-        Agv["rcs-agv (9094)"]
-        Vda["rcs-vda (9097)"]
-    end
+**同组子任务顺序推进，单个子任务内部可以并行。** T-03 的移动与举升可以有重叠时间，T-04 仍要等待 T-03 完成。条件分支还可以跳过部分步骤。场景定义控制业务顺序，路权和车端状态决定某一步此刻能不能执行。
 
-    Dispatch["rcs-dispatch 事件驱动内核 (19110)"]
-
-    subgraph Infra["数据与中间件"]
-        PG["PostgreSQL (业务库 / 乐观锁 / Outbox)"]
-        Redis["Redis (Stream / Lua锁 / 快照)"]
-        Broker["MQTT Broker (1883)"]
-    end
-
-    Robots["多品牌叉车 / agvsim 仿真车队"]
-
-    Client --> GW
-    GW -.-> Nacos
-    GW --> Orch
-    GW --> Map
-    GW --> Agv
-    GW --> Vda
-    GW -->|"boardproxy 只读代理"| Dispatch
-
-    Orch --> Map
-    Agv --> Map
-
-    Orch --> PG
-    Orch -->|"任务事件"| Redis
-    Map --> PG
-    Map <-->|"编辑锁"| Redis
-    Agv --> PG
-
-    Dispatch --> PG
-    Dispatch <-->|"消费 / Lua锁 / 快照"| Redis
-    Dispatch <-->|"gRPC 指令与增量流"| Vda
-    Dispatch -->|"回调与对账"| Client
-
-    Vda <--> Broker <--> Robots
-```
-
-**以「成品托盘入库」为例走一遍全链路：**
-假设产线接驳口 `IN-01` 放着一只成品托盘（载具编号 `CAR-88`），FMS 下发入库指令，要求把 `CAR-88` 搬到高位货架 2 层库位 `A-01-L2`：
-1. **网关入口**：FMS 带着 Bearer Token 调用 `rcs-gateway`（8110）建组接口。网关验签后通过 `Nacos` 找到 `rcs-orchestrator`（9096）发起 gRPC 调用。
-2. **工作流建组**：`rcs-orchestrator` 读取「成品入库」场景模板，调用 `rcs-map`（9095）确认点位 `IN-01` 与 `A-01-L2` 存在，在 PostgreSQL 写入 1 条任务组 `TG-001` 和 4 条有序子任务：`T-01`（空车开往 `IN-01`）→ `T-02`（在 `IN-01` 伸叉取托盘 `CAR-88`）→ `T-03`（载货开往 `A-01-L2` 接近点并提前举升）→ `T-04`（放货缩叉并绑定库位）。写库成功后向 `Redis Stream` 发送一条轻量通知 `GROUP_CREATED`。
-3. **调度执行**：后台的 `rcs-dispatch` 毫秒级收到通知，从 PostgreSQL 领出 `T-01`，通过 `Redis Lua` 锁住沿途路段和网格，调用 `rcs-vda`（9097）向 1 号叉车发单。
-4. **车端闭环与回调**：`rcs-vda` 通过 `MQTT` 下发指令并接收车辆上报，过滤冗余心跳后经 gRPC 流把到位变化实时推给 `rcs-dispatch`。4 个步骤接力完成后，`rcs-dispatch` 把 `CAR-88` 绑定到 `A-01-L2`，并通过 Outbox 事件台账按顺序回调 FMS，同步更新 FMS 的载具库位投影。
-
-### 1.2 实际运行服务、端口与微服务治理
-
-| 服务名称 | 源码目录 | 二进制名 | 监听端口 | 核心职责 |
-|---|---|---|---|---|
-| `gateway` | `gateway-api/` | `rcs-gateway` | `8110` | 唯一对外 HTTP 入口，聚合 4 个 gRPC 服务路由、Bearer Token 鉴权、`/rcs/*` 主数据限流（60 次/分，超限 HTTP 429）、50 MB 请求体上限、`boardproxy` 调度只读代理及静态文件托管 |
-| `agv` | `rpc/agv` | `rcs-agv` | `9094` | 设备型号、车辆档案、载具档案及多品牌告警/状态字典维护，调用 `rcs-map` 校验地图引用并向 FMS 推送载具投影 |
-| `map` | `rpc/mapx` | `rcs-map` | `9095` | 地图拓扑、货架库位模型与版本快照管理，基于 Redis 提供地图并发编辑会话锁，与 FMS 同步站点和库位快照 |
-| `orchestrator` | `rpc/orchestrator` | `rcs-orchestrator` | `9096` | 场景模板与任务组编排，负责任务组创建、挂起、继续、取消与重试，提交后向 `Redis Stream` 发布任务生命周期事件 |
-| `vda` | `rpc/vda` | `rcs-vda` | `9097` | VDA5050 over MQTT 多品牌协议接入（仙工 / 海康 / 华睿），在协议层过滤冗余心跳并通过 `gRPC Server Streaming` 推送增量状态，执行叉车机构动作控制 |
-| `dispatch` | `rpc/dispatch` | `rcs-dispatch` | 无对外 gRPC 端口（本机 `127.0.0.1:19110`） | 事件驱动持久化工作流内核：消费 `Redis Stream` 与 `gRPC` 增量流，单车 Actor 协程推进，结合单事务收尾、乐观锁 `version`、Redis Lua 锁、故障自愈、Outbox 回调与 `/healthz` 心跳探针 |
-
-**框架与微服务治理要点：**
-- **服务注册与自定义发现（`common/nacosx`）**：手写基于 Nacos 的 gRPC 自定义 `resolver`（支持 `nacos://rcs-agv` 等动态发现与上下线推送），并处理了容器主机名 `nacos:9848` 被 `nacos://` 协议名劫持的建连问题。
-- **统一拦截器与参数校验（`common/errorx`）**：全部 gRPC 服务端挂载 `errorx.UnaryServerInterceptor`，统一执行 `buf/validate` 参数校验与业务错误码转换。
-- **框架内置保护（`go-zero`）**：内部 `zrpc` 客户端默认启用 Google SRE 自适应熔断器与 P2C 负载均衡，网关 `rest` 服务默认具备 CPU 自适应过载保护和路由级超时控制。
-
----
-
-## 2. 五大核心亮点架构图与仓储场景详解
-
-下面 5 节与简历中的 5 条亮点逐一对应。
-
-### 2.1 事件驱动持久化工作流引擎
+## 2. 哪些服务参与了一单搬运
 
 ```mermaid
 flowchart TD
-    Boot["启动 recoverRuns: 从 PG 与车端快照重建在途态"]
-
-    subgraph Producers["1. 上游事件源"]
-        Orch["rcs-orchestrator 建组 / 取消 / 继续 / 重试"]
-        Vda["rcs-vda MQTT 协议层变化过滤"]
-    end
-
-    subgraph Transport["2. 事件传输层"]
-        Stream["Redis Stream (Consumer Group + XACK / XAUTOCLAIM)"]
-        GrpcStream["vdastream gRPC 增量流 (WatchStates)"]
-    end
-
-    subgraph Engine["3. rcs-dispatch 工作流执行内核"]
-        Consumer["loopTaskStream + loopVdaStateStream"]
-        Actors["ActorHub 单车状态机 goroutine (专属 channel)"]
-        Kick["kickCh 即时唤醒 + 低频看门狗"]
-        Exec["ExecutorRegistry (ThirdParty / InPlace / VdaMove)"]
-    end
-
-    Boot --> Engine
-    Orch -->|"XADD 轻量通知"| Stream --> Consumer
-    Vda -->|"stateChanged 过滤"| GrpcStream --> Consumer
-    Consumer --> Actors --> Kick --> Exec
+    F[FMS 或操作台] --> A[任务入口]
+    A --> B[编排服务 orchestrator]
+    B -->|建组并写入全部步骤| P[(PostgreSQL)]
+    B -.开启时发送通知.-> R[Redis Stream]
+    R -.唤醒.-> D[调度服务 dispatch]
+    P -->|读取可执行步骤| D
+    D -->|写入进度| P
+    D -->|下发订单与机构动作| V[协议服务 vda]
+    V -->|MQTT| C[叉车]
+    C -->|状态与动作结果| V
+    V -->|gRPC 状态流| D
 ```
 
-**核心概念对应关系（工作流视角）：**
-- **工作流定义** = 场景模板（`rcs_scene`），定义步骤顺序、条件分支（`branch_edges`）和动作参数。
-- **工作流实例** = 任务组（`rcs_task_group`）+ Redis 上下文变量池（`GroupVars`）。
-- **工作流节点** = 子任务（`rcs_task`），按同组 `priority` 与 `id` 严格串行推进，支持条件分支跳过、单步挂起与继续、失败重试。
-- **节点执行插件** = 可插拔 `StepExecutor`（`executor.go`），分别适配 VDA 车辆移动、原地机构动作和第三方平台调度。
+从上往下读到叉车，再沿右侧反馈路径回到调度。**派单成功只表明指令已交给下一层，任务完成还需要后续状态。** FMS 回执单独见第 7 节。
 
-**仓储场景例子：**
-1. **正常入库接力（`TG-001`）**：`rcs-orchestrator` 把 `TG-001` 和 4 条子任务写进 PostgreSQL 后，往 `rcs:stream:task_events` 写入一条极短的 `GROUP_CREATED` 通知。`rcs-dispatch` 里的 `loopTaskStream` 用 `XREADGROUP BLOCK` 毫秒级收到通知，调用 `Kick()` 唤醒内核，从 PostgreSQL 按顺序领出第一步 `T-01` 发给 1 号叉车。1 号叉车到达 `IN-01` 后，`rcs-vda` 过滤掉每秒重复心跳，通过 `WatchStates` gRPC 流立刻把“已到点且停车”的增量帧推给 1 号车的专属 `VehicleActor` 协程，驱动 `T-01` 收尾并无缝领出第二步 `T-02`（取货），无需等待 2 秒定时扫表。
-2. **中途紧急取消**：假如 1 号叉车正背着 `CAR-88` 走 `T-03`，仓库管理员发现货架 `A-01-L2` 临时检修，在页面点「取消 `TG-001`」。编排服务更新库表并向 Redis Stream 写入 `GROUP_CANCELLED`，调度内核立刻通过 `ActorHub` 命中 1 号车在途任务，直接下发 `cancelOrder` 让车就地停稳并放锁。
-3. **崩溃防丢消息**：假如调度刚从 Redis Stream 读出 `GROUP_CREATED`、还没来得及 `XACK` 就进程重启，消息留在消费组的 Pending 列表里。重启后 `loopTaskStream` 定期调用 `XAUTOCLAIM` 重新认领超过 15 秒未确认的消息再处理一遍，配合数据库条件抢占保持幂等。
+| 仓库模块 | 负责什么 | 在例子里处理什么 |
+|---|---|---|
+| gateway-api | HTTP 入口、鉴权、接口转发 | 通过网关访问时接收请求，现场是否启用需以部署为准 |
+| rpc/orchestrator | 场景编排和任务管理 | 生成 TG-001 和四个子任务，处理取消、继续、重试 |
+| rpc/agv | 管理车辆资料与配置 | 识别车辆及机型 |
+| rpc/mapx | 地图、点位、路网数据 | 提供接驳口、货架接近点及路段信息 |
+| rpc/dispatch | 调度、路权、执行、状态推进与回执 | 决定下一步、用哪台车、哪些路段可放行 |
+| rpc/vda | 设备协议与机构动作 | 将调度请求转换为设备消息，接收车辆反馈 |
 
----
+六个模块是代码职责划分。现场各服务按单实例理解，不引入选主。go-zero 组织服务，gRPC 负责内部调用，Nacos 用于服务发现，MQTT 连接设备。车辆的位置会变化，AGV 资料表无法替代车端实时反馈。
 
-### 2.2 单事务状态跃迁与崩溃恢复保障
+## 3. 谁保存任务，谁通知调度
 
-```mermaid
-flowchart TD
-    Done["子任务到达终点 / 动作完成 / 触发暂停"]
+| 数据 | 位置 | 用途 |
+|---|---|---|
+| 场景模板 | `rcs_scene` | 定义步骤、参数和条件分支 |
+| 一张搬运单 | `rcs_task_group` | 记录整体状态、关联车辆等信息 |
+| 具体步骤 | `rcs_task` | 保存各步的顺序、动作和状态 |
+| 正在执行的订单 | `rcs_dispatch_run` | 保存执行进度，供重启恢复 |
+| 待处理通知 | `rcs:stream:task_events` | 提醒调度检查任务变化，启用 Stream 后使用 |
+| 对外回执 | `rcs_fms_task_event` | 保存事件编号、组内序号、投递与重试信息 |
 
-    subgraph Tx["PostgreSQL 单事务 (SettleTaskTx)"]
-        S1["1. 更新 rcs_dispatch_run 为终态 (DONE / FAILED)"]
-        S2["2. 终态守卫更新 rcs_task + 乐观锁 version = version + 1"]
-        S3["3. 处理条件分支跳过与点位排队名额释放"]
-        S4["4. 推进或挂起 rcs_task_group (version + 1) + 终态解除车辆锁"]
-        S5["5. 同事务写入 rcs_fms_task_event Outbox 台账"]
-        S1 --> S2 --> S3 --> S4 --> S5
-    end
-
-    Post["事务提交后执行外部副作用"]
-    RelLock["释放 Redis 路段租约"]
-    NextStep["组未结束且未挂起 -> Kick() 毫秒级拉起下一段"]
-
-    subgraph Guard["单实例崩溃恢复与存活探针"]
-        Recover["启动 recoverRuns: 读在途记录 + 车端位置重建态与租约"]
-        Graceful["SIGTERM 优雅停机: 停止派新单, 等当前写库完成后退出"]
-        Health["/healthz 心跳探针 (19110): 主循环超 60s 无心跳返 503 触发容器重启"]
-    end
-
-    Done --> S1
-    S5 --> Post
-    Post --> RelLock
-    Post --> NextStep
-```
-
-**仓储场景例子：**
-1. **断电崩溃零脏数据**：1 号叉车在 `A-01-L2` 刚完成最后一步 `T-04` 放货。如果按老写法分 6 次独立 SQL 写入，刚写完 `T-04 = 已完成` 服务器就断电，重启后就会出现“4 条子任务全完成了，但任务组 `TG-001` 还卡在执行中、1 号叉车还被锁着接不了新单”的僵局。改为 `SettleTaskTx`（`rpc/dispatch/internal/store/settle_tx.go`）后，这 5 步都在同一个数据库事务内原子提交，断电要么全提交成功、要么全回滚由重启后的 `recoverRuns` 重新收尾，绝不留下半截脏状态。
-2. **跨服务并发写表保护**：假如 `T-04` 收尾写「已完成」的同一毫秒，管理员在编排页面点了「取消 `TG-001`」，数据库依靠终态守卫（`status NOT IN 终态`）与乐观锁 `version = version + 1` 保证已完成的放货任务不会被取消覆盖。
-3. **进程假活自动拉起**：主循环每完成一轮推进都会刷新原子时间戳 `lastTickUnix`，容器探针定期请求 `127.0.0.1:19110/healthz` 检查心跳和数据库连通性，一旦主循环异常停滞即返回 503，由容器守护自动重启并走 `recoverRuns` 接管全部在途叉车。
-
----
-
-### 2.3 集中资源仲裁与 Redis Lua 分布式锁
-
-```mermaid
-flowchart TD
-    Coord["TrafficCoordinator 集中资源仲裁层"]
-
-    subgraph Seg["路段租约锁 (RedisStore)"]
-        DKey["Key: prefix:seg:map:segment"]
-        DAcq["acquireScript: 键空或同任务重连 -> SET PX"]
-        DRen["renewScript: 校验 bootID-seq 令牌 -> PEXPIRE"]
-        DRel["releaseScript: 校验令牌匹配 -> DEL"]
-        DKey --> DAcq --> DRen --> DRel
-    end
-
-    subgraph Grid["批量网格锁 (RedisGridStore)"]
-        GKey["Hash Key: prefix:grid:map"]
-        G1["acquireAllScript 阶段1: 全量校验无他车占用"]
-        G2["acquireAllScript 阶段2: 批量 HSET 写入过期时刻"]
-        GRel["gridReleaseScript: 校验 owner 匹配后 HDEL"]
-        GKey --> G1 --> G2 --> GRel
-    end
-
-    subgraph Map["地图编辑锁 (EditLockModel)"]
-        MKey["Key: prefix:map:edit:mapID (TTL 5m)"]
-        MStatus["GetMapLockStatus: 命中 token 顺带 Lua 续期"]
-        MSave["SaveMapConfig: 校验 token 一致后写库"]
-        MRel["Release: Lua 解析 JSON 校验 token 后 DEL"]
-        MKey --> MStatus --> MSave --> MRel
-    end
-
-    Coord --> DKey
-    Coord --> GKey
-    Coord --> MKey
-```
-
-**仓储场景例子：**
-1. **窄巷道会车与进程重启防误删（路段租约锁 `redis.go`）**：1 号叉车正走 `T-03` 驶入主通道 `SEG-A1`，`TrafficCoordinator` 在 Redis 写入值 `AGV-01/ORD-1\x1f<bootID>-12\x1f+1`。此时 2 号叉车想对向进入 `SEG-A1`，`acquireScript` 看到键已存在直接拒绝，2 号车停在路口等待。如果 1 号车驶出并释放锁后、之前因为网络延迟滞后的旧续期请求才到达，`renewScript` 发现键已不存在或归属令牌不匹配，绝不会把已释放的锁重新建出来，避免误锁通道。
-2. **车身占多格全成或全败（批量网格锁 `redis_grid.go`）**：1 号叉车背着托盘 `CAR-88` 在转弯处一共覆盖 6 个 500mm 网格。如果逐格加锁，锁到第 4 格发现被停在旁边的 3 号车占着，前 3 格就会留成垃圾锁。通过单 Hash 键 + `acquireAllScript` 两阶段原子脚本，先全量检查 6 个格都没过期冲突，全部空闲才一次 `HSET` 写入，一格被占就全都不占。
-3. **多人同时编辑仓库地图防覆盖（地图编辑锁 `editlock.go`）**：运维小王打开 1 号仓地图画布调整 `A-01-L2` 坐标时，后端发给他一把 UUID `token` 存入 Redis（TTL 5 分钟）。运维小李同时打开这张图时只能只读查看，页面提示「小王正在编辑」。小王编辑期间页面轮询锁状态时，后端用 Lua 核对 `token` 一致后顺带续期 5 分钟；点击保存时再次校验请求头 `X-Map-Lock-Token` 匹配才允许写入 PostgreSQL。
-
----
-
-### 2.4 长耗时异步执行与故障分级自愈
+### 3.1 开启 Redis Stream 后，消费者究竟做了什么
 
 ```mermaid
 sequenceDiagram
-    participant Stream as 事件流
-    participant Engine as rcs-dispatch
-    participant PG as PostgreSQL
-    participant Mech as 异步 goroutine
-    participant VDA as rcs-vda / 叉车
-
-    Stream->>Engine: 1. GROUP_CREATED 即时唤醒
-    Engine->>PG: 2. AssignAndMarkExecuting (version+1)
-    Engine->>VDA: 3. SendOrder (递增 orderUpdateId)
-
-    par 异步长耗时机构动作
-        Engine->>Mech: 4. startMechRun (context.WithCancel)
-        Mech->>VDA: ExecuteMechanism 分步执行举升与伸缩
-        Mech->>PG: 每步持久化 action_progress 与 DI 快照
-        Mech-->>Engine: 完成后回写状态并 Kick() 唤醒
-    and 增量状态推送
-        VDA-->>Stream: 过滤心跳后经 WatchStates 推送变化帧
-    end
-
-    alt 通道受阻触发旧单冲突或请求新 base
-        Engine->>VDA: 5. startCancelResend 发送 cancelOrder
-        Engine->>Engine: 非阻塞采样停稳后递增 orderSeq 重发
-    end
-
-    Engine->>PG: 6. SettleTaskTx 单事务终态 + 推进组 + 解锁 + Outbox
-    Engine->>Engine: 7. 释放 Redis 租约并 Kick() 派发下一段
+    participant O as 编排
+    participant P as PostgreSQL
+    participant R as Redis
+    participant D as 调度
+    O->>P: 提交 TG-001 和四条子任务
+    O->>R: XADD 建组通知
+    R-->>D: XREADGROUP 返回事件
+    D->>D: Kick 唤醒主循环
+    D->>R: XACK 确认通知
+    D->>P: 主循环查询并领取可执行步骤
+    P-->>D: T-01
 ```
 
-**仓储场景例子：**
-1. **长耗时举升不阻塞其他叉车（`mechanism.go` / `moving.go`）**：1 号叉车在 `A-01-L2` 执行放货（`T-04`），货叉从地面升到 2 层、前移伸叉、放托盘、缩叉、降叉一整套动作要花 40 秒。调度内核把这 40 秒交给独立 `goroutine`（`mechRun`）执行，自己继续给 2 号、3 号叉车派单和续期路段租约；每完成一步就把进度和车端传感器 DI 快照存进 `rcs_task.action_progress`，全部做完瞬间调用 `Kick()` 唤醒收尾。如果 40 秒期间操作员拍下急停，`context.WithCancel` 立刻中止后续动作，并在超时或中止时自动清理选位 DO 信号。
-2. **通道临时挡路后的非阻塞重发（`cancelresend.go`）**：1 号叉车走 `T-03` 到半路，有个临时托盘挡在通道口触发激光避障，车停住并上报 `newBaseRequest=true`（或旧单冲突码 `90006`）。调度向 1 号车发 `cancelOrder` 后，进入 `cancelResendState` 非阻塞状态机，完全不卡住调度主循环；工人搬走障碍物、调度连续两次采样到车位移小于 50mm 且 `driving=false` 确认停稳后，递增全局单调的 `orderUpdateId`（防止序号回退被车端拒收），从车前方最近的节点续发剩余路线。
-3. **故障分级自动恢复（`recovery.go`）**：如果 1 号车因 Wi-Fi 闪断离线或避障报警导致任务暂停，`classifyPauseReason` 判定为**环境故障**；恢复循环监测到车辆重新在线、处于自动模式且报警消除后，自动把 `T-03` 重置为「待下发」重新派发。相反，如果暂停原因是「库位 `A-01-L2` 没配层高」这类**配置数据故障**，系统严格拦截自动恢复，留在暂停态等待运维补齐配置后人工点重试，防止无限失败刷屏。
+图中展示一种可能的顺序。消费协程和调度主循环并发运行，查库与 ACK 没有固定先后关系。建组通知主要携带事件类型和任务组编号。消费协程调用 `Kick()`，向容量为 1 的 `kickCh` 非阻塞写入信号。多条通知可以合并为一次唤醒，主循环从数据库重新判断可执行任务。
 
----
+| 事件 | 调度收到后做什么 |
+|---|---|
+| GROUP_CREATED | 唤醒主循环，查询新任务 |
+| GROUP_CONTINUED | 重新检查被暂停的任务是否能继续 |
+| TASK_RETRIED | 重新查询可重试步骤 |
+| GROUP_CANCELLED | 触发在途任务取消，进入停车确认与收尾流程 |
 
-### 2.5 事务性 Outbox 与跨系统最终一致
+T-01 完成后，调度更新数据库并推进下一步。这里不需要编排服务重新通过 Redis 投递完整的 T-02。**XACK 只确认这条通知已经过消费处理，不能证明已派车、已取货或已完成建组后的所有步骤。**
+
+### 3.2 出故障时分别靠什么恢复
+
+| 故障位置 | 结果及处理 |
+|---|---|
+| PG 提交后，XADD 之前进程退出 | Redis 没有消息可认领。已入库任务可由巡检重新发现，取消等控制状态也需要重新核对 |
+| 消费后、XACK 前退出 | 已进入 Pending 的消息可由 XAUTOCLAIM 重新认领，重复处理仍需检查当前任务状态 |
+| XACK 后、主循环领取前退出 | 依靠启动首轮扫描和持久化任务状态恢复，不能再依赖这条 ACK 过的消息 |
+| 已发给车但数据库还未记录成功 | 需要与车端订单号、当前位置和动作反馈核对，直接重发可能重复执行 |
+
+每小时 200 组相当于平均 18 秒一组，不能据此推算设备上报频率。复用现有 Redis 的理由是减少等待和额外组件。只有需要保存每一次中间变化且无法从库中还原时，才值得考虑把内部通知也写入事务性事件表。
+
+## 4. 调度被唤醒之后，哪段代码真正发车
 
 ```mermaid
 flowchart TD
-    Change["T-04 放货完成: 载具 CAR-88 绑定至库位 A-01-L2"]
-
-    subgraph EventPath["链路 A: Outbox 事件台账 (eventSink)"]
-        E1["同事务写入 rcs_fms_task_event (唯一去重 + 组内 sequence)"]
-        E2["非阻塞 kickCh 即时唤醒投递协程"]
-        E3["按 sequence 严格保序 POST 回调 FMS"]
-        E4["FMS 暂不可达 -> 按 1s / 2s / 4s 指数退避重试"]
-        E1 --> E2 --> E3 --> E4
-    end
-
-    subgraph CarrierPath["链路 B: 载具库位权威对账 (fms_carrier_storage)"]
-        C1["rcs_carrier 写入本地权威位置 A-01-L2 与 bound_at"]
-        C2["复用连接池 PUT 推送 FMS 内部投影接口"]
-        C3["失败不回滚本地状态, 交由防重入异步协程定时补推"]
-        C4["推送成功执行 MarkCarrierFMSSyncedCAS (校验 bound_at)"]
-        C1 --> C2 --> C3 --> C4
-    end
-
-    Change --> E1
-    Change --> C1
+    A[任务变化或车端状态变化] --> K[Kick]
+    B[首单启动延时到期] --> K
+    K --> T[主循环执行 tick]
+    W[定时巡检] --> T
+    T --> R[更新车辆位置与路权]
+    R --> S[推进在途任务]
+    S --> F[检查冲突与车辆占用]
+    F --> N[领取新的可执行任务]
 ```
 
-**仓储场景例子：**
-假设 1 号叉车刚刚把 `CAR-88` 稳稳放到货架 `A-01-L2` 上，正好赶上 FMS 服务器发版重启，HTTP 接口断开 10 秒：
-1. **链路 A（任务进度回调不丢、不乱序，`events.go`）**：
-   - `T-04` 完成时，事件台账 `rcs_fms_task_event` 已在同一个数据库事务里记下了 `TASK_COMPLETED`（序号 5）和整组 `COMPLETED`（序号 6），并靠唯一键 `(task_group_code, status, task_code, detail_key)` 防重。
-   - 投递协程尝试 POST 给 FMS 失败，按 1 秒、2 秒、4 秒指数退避重试；由于投递 SQL 严格只取同组最小未送达序号，序号 5 没送达前绝不会先把序号 6 发给 FMS，等 FMS 重启恢复后，FMS 会严格按先子任务完成、后整组完成的顺序收到全部回调。
-2. **链路 B（载具库位同步不回滚、防并发覆盖，`fms_carrier_storage.go`）**：
-   - 货已经真实放在 `A-01-L2` 货架上了，RCS 作为权威源绝不会因为 FMS 连不上就把本地库位回滚成“未放货”。
-   - 独立对账协程（带 `carrierSyncRunning` 防重入锁与 30 秒超时隔离）每隔 2 秒扫描未同步记录并复用连接池补推给 FMS 的内部投影接口。
-   - 假设对账协程刚把“在 `A-01-L2`（时间 `t1`）”推给 FMS 耗时 2 秒，这 2 秒内仓库又发了一笔紧急出库把 `CAR-88` 取走了（本地 `bound_at` 更新成了 `t2`）。对账协程收到 HTTP 200 后执行 `MarkCarrierFMSSyncedCAS`（`WHERE carrier_code = 'CAR-88' AND bound_at = t1`），影响行数为 0，不会把 `t2` 的新出库状态误标为已同步，下一轮对账会自动把最新出库状态补推给 FMS，保证两边最终一致。
+`rcs-vda` 过滤重复状态，通过 `WatchStates` 发送关键变化。调度按车号将事件送入对应的 Actor。每台车有独立的 goroutine 和 Channel，同车事件串行处理。车辆 A 的处理回调等待时，车辆 B 仍可处理自己的事件。
+
+**当前仍有全局调度循环。** Actor 收到状态后更新位置缓存、唤醒主循环。全局循环执行冲突检查、在途推进与派单。频繁的车辆变化仍可能触发多次全车检查。以当前规模，先保留统一的路权判断，避免在每台车的协程中重复决策。
+
+## 5. 重点看 T-03，移动和举升怎样重叠
+
+原来的问题有两个。第一，设定“等 1 秒”只记录了最早允许发单的时间，调度器可能到下一轮扫描才发现时间已到。第二，旧逻辑在处理等待中的首单时，可能先发移动指令，再看到举升失败。
+
+```mermaid
+flowchart TD
+    A[启动并行机构批次] --> B[记录最早发单时刻]
+    B --> C[注册一次性定时器]
+    C --> D[到期或机构返回后唤醒主循环]
+    D --> E{任务和路权仍有效吗}
+    E -->|否| X[进入取消或暂停流程]
+    E -->|是| F{已收到失败或已超时吗}
+    F -->|是| X
+    F -->|否| G{启动延时已到吗}
+    G -->|否| D
+    G -->|是| H[发出首条移动指令]
+    H --> I[检查机构执行结果]
+    I -->|失败| X
+    I -->|成功| J[继续检查车辆到达条件]
+    J --> K[条件满足后推进放货]
+```
+
+**举升先结束**时，成功回调会唤醒调度，尚未到启动时间就继续等待。**举升仍在进行**时，允许并行的动作在延时到期后可以与移动重叠。**举升已经失败**时，调度在发单前读取执行结果并暂停任务。两项动作最终都要通过各自的完成检查。
+
+回调只执行 `s.Kick()`，由主循环重新检查任务，避免定时器直接向车辆下发指令。调度忙时仍可能延后。时间到达也不能证明货叉已开始移动，软件状态检查无法替代设备互锁和现场安全验证。
+
+### 本地回归结果与指标含义
+
+使用 Go `testing/synctest`、内存任务存储和模拟车辆，运行真实调度循环。测量的是启动机构批次到调用首条移动指令的时间，未计入真实机械响应与网络耗时。
+
+| 条件 | 改动前 | 改动后 |
+|---|---|---|
+| 2 秒扫描，举升耗时 6 秒 | 第 2 秒发单 | 第 1 秒发单 |
+| 30 秒扫描，举升耗时 6 秒 | 第 6 秒由举升完成唤醒 | 第 1 秒发单 |
+| 30 秒扫描，举升在 0.2 秒成功 | 前 7 秒未发单 | 第 1 秒发单 |
+| RPC 报错、空应答、批次失败 | 三个场景均发出过移动指令 | 全部暂停，移动指令数为 0 |
+| 批内单项失败、发单前超时 | 未记录基线 | 两个场景均暂停，移动指令数为 0 |
+
+8 个场景经过 10 轮竞态检测。复现时在 Go 仓库根目录运行下列命令。
+
+```bash
+go test -race -count=10 -run '^TestLiftFirstDispatch$' ./rpc/dispatch/internal/sched
+```
+
+**1 秒是触发延时。** 不能将它写成整单节省 50%，也不能据此推断现场吞吐量翻倍。当前检查覆盖发单前已观察到的异常，机构在检查后才失败的情况仍需后续停车与暂停逻辑处理。
+
+## 6. 两台车同时争用一个路口怎么办
+
+A 车和 B 车都要经过路口。A 车已持有路段租约，B 车本轮不能取得该段路权，就要在放行前等待。调度还会根据车身占用的网格判断空间冲突，避免只检查路线编号。
+
+- **路段锁**约束谁能使用一段路。Redis 实现通过持有令牌校验续租和释放，旧进程的迟到请求不能随意释放新租约。
+- **网格锁**约束一片区域。假设 B 车要申请 5 格，第 4 格被 A 占用。Lua 脚本先检查全部网格，发现冲突后整批失败，前 3 格也不会被 B 占住。
+- **停稳和放锁**是两个阶段。取消指令发出后，必须区分指令下发、车辆反馈与占用释放。超时和掉线要单独核查，不能把响应超时当成停车证明。
+
+单实例仍有多车竞争。仓库默认使用内存路权管理，Redis 是可配置实现。数据库事务中释放任务组的车辆绑定，与释放内存或 Redis 中的道路占用属于不同操作。
+
+## 7. T-04 完成了，FMS 暂时连不上怎么办
+
+```mermaid
+flowchart TD
+    A[放货完成] --> B[事务更新任务和任务组]
+    B --> C[后台扫描变化的任务组]
+    C --> D[推导并补写回执台账]
+    D --> E[按组选择可发送回执]
+    E --> F{FMS 返回成功吗}
+    F -->|是| G[记录已发送]
+    F -->|否| H[保存次数与下次重试时间]
+    H --> E
+```
+
+**第一步，保证本地进度一致。** `SettleTaskTx` 把在途记录、子任务终态判断、任务组推进和必要的车辆解绑放在 PostgreSQL 事务中。终态条件可阻止部分重复更新。仅有 `version = version + 1` 还不能证明每个写入都检查了旧版本。
+
+**第二步，生成回执。** 当前调度收尾调用没有传入可选的 `OutboxEvent`。后台 `reconcile` 读取任务组与步骤状态，推导事件并写入回执台账。状态提交和回执插入之间存在时间窗口。若业务要求完整记录每次短暂的中间状态，需要进一步设计同事务写入与去重。
+
+**第三步，按组投递。** TG-001 的第 2 条回执正在重试时，第 3 条要等待，其他组可继续。投递失败会记录下一次尝试时间。已放弃事件有单独处理规则，不能承诺无限重试或所有回执必达。若 FMS 已处理但响应丢失，接收端仍需要按事件标识去重。
+
+**载具库位另有一条同步流程。** 假设 CAR-88 先绑定 A 库位，随后移动到 B。A 的回调迟到时，数据库按旧的 `bound_at` 尝试标记已同步。绑定时间已经变化，条件更新应影响 0 行，B 的新记录仍可参与下一次补偿。这只能保护本地同步标记，远端过期写入还要依靠版本校验或后续对账纠正。
+
+## 8. 重启恢复与排查顺序
+
+服务恢复时，`recoverRuns` 读取在途记录，重建路线和订单进度，结合车端位置核对当前段并重新申请路权。对于车端已经持有的订单，恢复时避免无条件重发。数据库无法独立证明物理动作是否完成，取放货异常时还要核对设备输入信号（DI）、载具状态和已完成步骤。
+
+| 现场现象 | 先检查 | 再检查 |
+|---|---|---|
+| 建组后一直没派车 | PG 是否有首个可执行步骤 | 车辆是否可用、路权是否冲突、Stream 两端是否启用 |
+| 车辆到了却不放货 | 举升批次结果及单项状态 | 到达判断、DI 信号、暂停原因 |
+| 取消后道路仍被占用 | 是否正在等待停稳 | 路权持有者、续租状态与车辆实时位置 |
+| RCS 已完成，FMS 仍显示执行中 | 对账是否生成回执 | 组内前序回执、重试时间和最近响应 |
+| 重启后任务卡住 | 在途记录与车端订单是否匹配 | 路权是否重建、机构状态是否明确 |
+
+## 9. 看代码时从这些入口开始
+
+以下路径相对 `/Users/chenpeng/Projects/RCS/RCS`。表中的 `sched/` 代表 `rpc/dispatch/internal/sched/`。
+
+| 想弄明白的问题 | 代码位置 |
+|---|---|
+| 谁建组、谁发通知 | `rpc/orchestrator/internal/logic/createtaskgrouplogic.go`、同目录 `common.go` |
+| 消费、确认和重新认领 | `common/taskevent/stream.go`、`sched/event_loop.go` |
+| 同车事件如何排队 | `sched/actor.go`、`handleActorEvent` |
+| 主循环、首次派车与异常恢复 | `sched/scheduler.go` 中的 `loop`、`tick`、`firstDispatch`、`advanceOne`、`recoverRuns` |
+| 举升结果与回归测试 | `sched/moving.go`、`sched/moving_dispatch_test.go` |
+| 任务收尾事务 | `rpc/dispatch/internal/store/settle_tx.go` 及 `scheduler.go` 中的调用参数 |
+| FMS 回执与库位同步 | `sched/events.go`、`rpc/dispatch/internal/store/event.go`、`sched/fms_carrier_storage.go` |
+
+### 默认配置与下一步
+
+仓库的 `rpc/orchestrator/etc/orchestrator.yaml` 和 `rpc/dispatch/etc/dispatch.yaml` 均设置 `TaskStream.Enabled: false`。调度侧 `Traffic.Store: memory`，`ScanIntervalSec: 2`。事件消费端和车辆流连接都已配置且巡检参数有效时，循环采用看门狗周期。启用前需核对两端配置和运行日志。
+
+最值得继续验证的是**举升开始反馈和重启边界**。先查设备有没有可信的“已启动”反馈，再验证等待首单时断电、车端已收到订单但数据库尚未更新、取消与到期唤醒同时发生等场景。其次验证 Stream 发布失败后的控制状态恢复，以及 FMS 回执重试耗尽后的人工补发。当前规模下无需先引入额外消息中间件。
