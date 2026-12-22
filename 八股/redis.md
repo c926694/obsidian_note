@@ -1,55 +1,80 @@
 # 基础概念
 
+## Redis 支持的数据类型
+
+**5 大基础类型**
+
+| 类型 | 底层结构 | 核心特点 | 常用命令 | 典型场景 |
+|------|---------|---------|---------|---------|
+| String | SDS | 最基础，value 最大 512MB | SET / GET / INCR / EXPIRE | 缓存、计数器、分布式锁、Session |
+| List | quicklist | 双向链表，两端操作 O(1) | LPUSH / RPUSH / LPOP / BRPOP | 简单消息队列、最新列表、时间线 |
+| Hash | listpack + dict | 存对象，field 级操作 | HSET / HGET / HGETALL | 对象缓存（用户、商品信息） |
+| Set | intset + listpack + dict | 元素唯一、无序、集合运算 | SADD / SISMEMBER / SINTER / SUNION | 去重、共同好友、标签、抽奖 |
+| Zset | listpack + skiplist + dict | 按 score 排序，范围查询 | ZADD / ZRANGE / ZRANGEBYSCORE | 排行榜、延迟队列、滑动窗口限流 |
+
+**3 大特殊类型**
+
+| 类型 | 本质 | 核心特点 | 典型场景 |
+|------|------|---------|---------|
+| Bitmap（位图） | 就是 String 的位操作 | 1 bit 存一个状态，极省内存（10 亿人签到约 125MB） | 签到、在线状态 |
+| HyperLogLog | 去重计数算法 | 计数 2^64 个元素只需 12KB，误差 0.81%，非精确 | UV 统计 |
+| GEO | 底层 Zset + geohash 编码 | 存经纬度，支持距离计算、范围查找 | 附近的人、距离排序 |
+
+**高级类型**
+
+| 类型 | 说明 | 场景 |
+|------|------|------|
+| Stream | 专为消息队列设计：消费者组、ack 确认、持久化、顺序保证 | 真正的消息队列 |
+
+**易混点**
+
+- List 队列 vs Stream 队列：List 弹出即删，消费者挂了消息丢失、无确认；Stream 有 ack + 消费者组 + 持久化
+- Bitmap 没有独立结构：就是 String，用 SETBIT / GETBIT 按位操作
+- GEO 没有独立结构：底层是 Zset，score 存 geohash 编码
+- HyperLogLog 有误差（0.81%），精确计数用 Set 或 DB
+- Zset 底层（大数据量）= skiplist + dict：跳表做范围查询，dict 做 O(1) 按 member 查 score
+
+**时间复杂度速查**
+
+| 类型          | 增                  | 删                | 单点查                         | 范围查                       |
+| ----------- | ------------------ | ---------------- | --------------------------- | ------------------------- |
+| String      | O(1) SET           | O(1) DEL         | O(1) GET                    | 无                         |
+| List        | O(1) LPUSH / RPUSH | O(1) LPOP / RPOP | O(N) LINDEX                 | O(N) LRANGE               |
+| Hash        | O(1) HSET          | O(1) HDEL        | O(1) HGET                   | O(N) HGETALL（N = field 数） |
+| Set         | O(1) SADD          | O(1) SREM        | O(1) SISMEMBER              | O(N) SMEMBERS / SINTER    |
+| Zset        | O(logN) ZADD       | O(logN) ZREM     | O(1) ZSCORE / O(logN) ZRANK | O(logN+M) ZRANGE，M = 返回数  |
+| Bitmap      | O(1) SETBIT        | O(1)             | O(1) GETBIT                 | 无                         |
+| HyperLogLog | O(1) PFADD         | 无                | O(1) PFCOUNT                | 无                         |
+| GEO         | O(logN) GEOADD     | O(logN) ZREM     | O(logN) GEOPOS              | O(N+logM) GEOSEARCH       |
+| Stream      | O(1) XADD          | O(1) XDEL        | O(logN)                     | O(logN+M) XRANGE          |
+
+**复杂度要点**
+
+- Hash 的 HGETALL 是大 key 慢命令：field 上万时阻塞整个 Redis，改用 HSCAN 渐进遍历
+- List 的 LINDEX O(N)：不要拿 List 当数组做随机访问
+- Set 集合运算（SINTER / SUNION）O(N)：集合巨大时全量计算很慢
+- Zset 单点 O(1)（dict）+ 范围 O(logN+M)（skiplist）→ 排行榜场景快的根本原因
+- 范围查几乎都是 O(logN+M)：**M 是返回条数，分页限制 M 比优化 N 更重要**
+
+## Redis 应用场景
+1. 缓存
+2. 存储会话
+3. 分布式锁
+4. 限流器
+5. 排行榜
+6. 用户关系
+
 ## Redis 为什么快
 
-**一、内存操作
+**一、内存操作**
 
-```
-磁盘寻址：约 10ms
-内存寻址：约 100ns
-              差 10 万倍
-```
+内存寻址在百纳秒级，磁盘寻址在毫秒级，相差数个数量级。持久化（RDB 通过 `fork` 子进程写入，AOF 追加缓冲并异步刷盘）尽量避开主命令执行链路。
 
-持久化（RDB/AOF）不阻塞主流程：RDB fork 子进程写，AOF 追加写文件+异步刷盘。
+**二、单线程执行命令**
 
-**二、单线程模型
+命令执行始终在主线程串行完成，彻底省去多线程**锁竞争**与**线程上下文切换**开销。由于内存读写极快，Redis 的性能瓶颈通常在于**网络 IO 与内存带宽**。需要注意的是，单线程下执行 `KEYS *` 或大 key 的 `HGETALL` 等慢命令会阻塞后续全部请求。
 
-6.0 之前网络 IO 和命令执行都是单线程。
-
-**好处**：没有**锁竞争**、**上下文切换**
-
-**代价**：只能用一核，所以 Redis 瓶颈在**网络 IO 和内存带宽**，不在 CPU。
-
-6.0 之后引入多线程处理网络 IO，但命令执行仍然是单线程。
-
-**注意**：单线程下执行慢命令（`KEYS *`、大 key 的 `HGETALL`）会阻塞整个 Redis。
-
-**三、多路 IO 复用（重点）**
-
-**对比理解**
-
-```
-传统 BIO：
-线程1 ── read() ── 等数据 ── 被挂起
-线程2 ── read() ── 等数据 ── 被挂起
-N 个连接 = N 个线程，几千就撑不住了
-
-Redis epoll：
-主线程：epoll_wait() ← 内核通知哪些 FD 有数据
-        → 只处理有数据的 FD → read() → 执行 → write()
-        → 回到 epoll_wait()
-10 万连接 → epoll 只返回有数据的几个 → 只处理这几个
-```
-
-| | BIO | epoll（Redis） |
-|--|-----|---------------|
-| 等待方式 | 每连接一个线程阻塞 read | 一个线程等 epoll 通知 |
-| 连接数 | ~几千 | 10 万+ |
-| CPU 利用 | 线程切换浪费大量 CPU | 只处理有数据的连接 |
-
-**平台差异**：Linux 用 epoll、macOS 用 kqueue、Solaris 用 evport，统一封装在 ae 事件循环里。
-
-**四、数据结构优化**
+**三、数据结构优化**
 
 | 结构     | 底层实现                       | 为什么快                   |
 | ------ | -------------------------- | ---------------------- |
@@ -63,6 +88,10 @@ Redis epoll：
 1. 范围查询（`ZRANGE` / `ZREVRANGE`）定位起点后沿最底层有序链表顺序前进，无需中序遍历回溯；
 2. 实现与调试更简单（例如在节点上维护 `span` 即可 $O(\log N)$ 实现 `ZRANK`）；
 3. 指针开销可控，按概率分布平均每个节点约 1.33 个前进指针，低于红黑树固定维护左右子节点与父指针的内存占用。
+
+**四、多路 IO 复用与事件循环**
+
+Linux 使用 `epoll`、macOS 使用 `kqueue`、Solaris 使用 `evport`，统一封装在 `ae` 事件循环中。单线程通过事件驱动同时管理十万级连接，仅处理真正有数据到达的活跃连接。
 
 ## `epoll` 多路复用机制
 
@@ -84,7 +113,7 @@ Redis epoll：
 | **就绪检测复杂度** | $O(n)$ 全量扫描 | $O(n)$ 全量扫描 | $O(1)$ 直接返回就绪链表 |
 | **内核通知机制** | 轮询扫描 | 轮询扫描 | 回调驱动入队 |
 
-**五、多线程 IO（仅并行网络读写，命令执行仍为单线程）**
+## 多线程 IO（仅并行网络读写，命令执行仍为单线程）
 
 `epoll_wait` 始终由**主线程单独执行**，IO 线程池不调用 `epoll_wait`。配置参数 `io-threads N` 包含主线程本身（例如 `io-threads 4` 表示 1 个主线程 + 3 个 IO 工作线程，默认 `1` 关闭多线程）：
 
@@ -98,70 +127,6 @@ Redis epoll：
 | `read` / 协议解析   | 主线程   | 需设置 `io-threads-do-reads yes` 才并行 |
 | 命令执行           | 主线程单线程 | 主线程单线程（不变） |
 | `write` 写回响应    | 主线程   | IO 线程池并行 |
-
-## Redis 支持的数据类型
-
-**5 大基础类型**
-
-| 类型 | 底层结构 | 核心特点 | 常用命令 | 典型场景 |
-|------|---------|---------|---------|---------|
-| String | SDS | 最基础，value 最大 512MB | SET / GET / INCR / EXPIRE | 缓存、计数器、分布式锁、Session |
-| List | quicklist | 双向链表，两端操作 O(1) | LPUSH / RPUSH / LPOP / BRPOP | 简单消息队列、最新列表、时间线 |
-| Hash | dict + listpack | 存对象，field 级操作 | HSET / HGET / HGETALL | 对象缓存（用户、商品信息） |
-| Set | intset + dict | 元素唯一、无序、集合运算 | SADD / SISMEMBER / SINTER / SUNION | 去重、共同好友、标签、抽奖 |
-| Zset | skiplist + dict | 按 score 排序，范围查询 | ZADD / ZRANGE / ZRANGEBYSCORE | 排行榜、延迟队列、滑动窗口限流 |
-
-**3 大特殊类型**
-
-| 类型 | 本质 | 核心特点 | 典型场景 |
-|------|------|---------|---------|
-| Bitmap（位图） | 就是 String 的位操作 | 1 bit 存一个状态，极省内存（10 亿人签到约 125MB） | 签到、在线状态 |
-| HyperLogLog | 去重计数算法 | 计数 2^64 个元素只需 12KB，误差 0.81%，非精确 | UV 统计 |
-| GEO | 底层 Zset + geohash 编码 | 存经纬度，支持距离计算、范围查找 | 附近的人、距离排序 |
-
-**高级类型**
-
-| 类型 | 说明 | 场景 |
-|------|------|------|
-| Stream（5.0 引入） | 专为消息队列设计：消费者组、ack 确认、持久化、顺序保证 | 真正的消息队列 |
-
-**易混点**
-
-- List 队列 vs Stream 队列：List 弹出即删，消费者挂了消息丢失、无确认；Stream 有 ack + 消费者组 + 持久化
-- Bitmap 没有独立结构：就是 String，用 SETBIT / GETBIT 按位操作
-- GEO 没有独立结构：底层是 Zset，score 存 geohash 编码
-- HyperLogLog 有误差（0.81%），精确计数用 Set 或 DB
-- Zset 底层 = skiplist + dict：跳表做范围查询，dict 做 O(1) 按 member 查 score
-
-**时间复杂度速查**
-
-| 类型          | 增                  | 删                | 单点查                         | 范围查                       |
-| ----------- | ------------------ | ---------------- | --------------------------- | ------------------------- |
-| String      | O(1) SET           | O(1) DEL         | O(1) GET                    | 无                         |
-| List        | O(1) LPUSH / RPUSH | O(1) LPOP / RPOP | O(N) LINDEX                 | O(N) LRANGE               |
-| Hash        | O(1) HSET          | O(1) HDEL        | O(1) HGET                   | O(N) HGETALL（N = field 数） |
-| Set         | O(1) SADD          | O(1) SREM        | O(1) SISMEMBER              | O(N) SMEMBERS / SINTER    |
-| Zset        | O(logN) ZADD       | O(logN) ZREM     | O(1) ZSCORE / O(logN) ZRANK | O(logN+M) ZRANGE，M = 返回数  |
-| Bitmap      | O(1) SETBIT        | O(1)             | O(1) GETBIT                 | 无                         |
-| HyperLogLog | O(1) PFADD         | 无                | O(1) PFCOUNT                | 无                         |
-| GEO         | O(logN) GEOADD     | O(logN) ZREM     | O(logN) GEOPOS              | O(N+logM) GEOSEARCH       |
-| Stream      | O(1) XADD          | O(1) XDEL        | O(logN)                     | O(logN+M) XRANGE          |
-
-**复杂度要点**
-
-- Hash 的 HGETALL 是大 key 慢命令：field 上万时阻塞整个 Redis，改用 HSCAN 渐进遍历
-- List 的 LINDEX O(N)：别拿 List 当数组做随机访问
-- Set 集合运算（SINTER / SUNION）O(N)：集合巨大时全量计算很慢
-- Zset 单点 O(1)（dict）+ 范围 O(logN+M)（skiplist）→ 排行榜场景快的根本原因
-- 范围查几乎都是 O(logN+M)：**M 是返回条数，分页限制 M 比优化 N 更重要**
-
-## redis应用场景
-1. 缓存
-2. 存储会话
-3. 分布式锁
-4. 限流器
-5. 排行榜
-6. 用户关系
 
 # 缓存
 
@@ -268,7 +233,7 @@ SET lock NX EX 3s → 失败 → 自旋：重试 GET cache（大概率已回填�
 1. 大量 key 设置了相同的过期时间（如缓存统一 1 小时，整点全过期）
 2. Redis 宕机 / 重启：缓存整体不可用，所有请求直接落 DB（比 key 过期更严重的雪崩）
 
-**解决方案
+**解决方案**
 
 **事前（预防为主）**：
 1. **过期时间加随机值**（最核心一招）：TTL = 基础值 + 随机值（如 1h + random(0, 10min)），key **错峰过期**
@@ -276,7 +241,7 @@ SET lock NX EX 3s → 失败 → 自旋：重试 GET cache（大概率已回填�
 3. 多级缓存：本地缓存 + Redis 两级，Redis 挂了本地还能扛一阵
 4. 高可用架构：主从 + 哨兵 / Cluster，宕机自动切换，缩短整体不可用窗口
 
-**事中（保 DB 不死）**：
+**事中（保护数据库）**：
 1. 限流 + 熔断：对 DB 访问限流，超阈值直接降级返回
 2. 互斥锁 / singleflight：防止同一时刻百万请求同时重建缓存
 3. 服务降级：返回默认值 / 兜底数据
@@ -285,33 +250,6 @@ SET lock NX EX 3s → 失败 → 自旋：重试 GET cache（大概率已回填�
 1. Redis 持久化（RDB / AOF）：重启后快速恢复，避免冷启动全部 miss
 2. 错峰重建：逐步回填缓存，防止恢复瞬间再次集中打 DB
 3. 监控告警 + 复盘：命中率 / QPS / DB 连接数监控，命中率骤降即告警
-
-## Redis 大 key
-
-**判定标准**：
-- String：value > 10KB
-- Hash / Set / Zset / List：元素 > 5000 个，或总内存 > 10MB
-
-**危害**：
-1. 慢命令阻塞：HGETALL / SMEMBERS / LRANGE 0 -1 在大 key 上是 O(N)，单线程下卡住整个 Redis
-2. 删除 / 过期也阻塞：DEL 大 key 是同步删除，O(N) 释放内存，主线程照卡
-3. 网络传输慢：大 value 序列化 + 传输占带宽
-4. 内存倾斜：集群下大 key 全落一个节点，该节点内存爆，其他节点空闲
-5. 持久化拖累：RDB 写盘、fork 时大 key 都是开销
-
-**怎么发现**：
-- `redis-cli --bigkeys`：在线扫描不阻塞，直接给 Top 大 key
-- `MEMORY USAGE key`（4.0+）：精确查单 key 内存
-- 慢日志：SLOWLOG 里频繁出现 HGETALL / SMEMBERS 全量命令就是信号
-
-**解决方案（核心 = 拆分）**：
-
-| 拆分方式 | 做法 | 适用 |
-|---------|------|------|
-| 拆 value | 大 JSON 拆字段改用 Hash | 大 String |
-| 分桶散列 | `key:0` ~ `key:99`，按 `hash(field) % 100` 路由（不要加 `{}`，避免 hash tag 把分桶聚回同一个槽） | 大 Hash / 大 Set |
-| 拆时间 | `feed:20260801` 按天拆 | 大 List / 大 Zset |
-| 拆集合 | 按业务前缀 / 类别拆 | 大 Set |
 
 # 缓存与数据库一致性
 
@@ -393,6 +331,33 @@ Redis 在每个 `redisObject` 结构体中只复用了一个 **24-bit `lru` 字�
 
 - **近似 LRU**：24-bit 字段记录最近一次访问的秒级时间戳（约 194 天回绕）。淘汰时不遍历全库，随机抽取 `maxmemory-samples`（默认 5）个 key，送入大小为 16 的有序**淘汰池（eviction pool）**与历史候选合并，每次淘汰池中空闲时间最长的 key。淘汰池保留了跨轮次的最旧候选，仅用 3 字节额外内存就能逼近精确 LRU 的命中率。
 - **近似 LFU**：解决 LRU 容易被一次性批量冷数据扫描污染的缺陷。同一 24-bit 字段划分为**高 16 位（分钟级上次访问时间戳 `ldt`）**与**低 8 位（对数递增的访问频率计数 `logc`，上限 255）**；访问越频繁计数按概率对数增长，长时间未访问则按时间差衰减计数，淘汰时踢出计数最低的 key。
+
+## Redis 大 key
+
+**判定标准**：
+- String：value 超过 10KB
+- Hash / Set / Zset / List：元素超过 5000 个，或总内存超过 10MB
+
+**主要危害**：
+1. **慢命令阻塞**：`HGETALL` / `SMEMBERS` / `LRANGE 0 -1` 在大 key 上复杂度为 $O(N)$，单线程执行会阻塞其他请求。
+2. **删除与过期阻塞**：`DEL` 删除大 key 会同步释放大量内存阻塞主线程（应改用异步非阻塞的 `UNLINK` 并开启 `lazyfree` 配置）。
+3. **网络带宽占满**：大体积 value 的序列化与传输占满网卡出口。
+4. **集群内存倾斜**：Cluster 下单个大 key 只属于一个哈希槽，导致单节点内存告警而其余节点空闲。
+5. **持久化抖动**：触发 RDB `fork` 与 COW 内存页复制时放大停顿与内存开销。
+
+**排查手段**：
+- `redis-cli --bigkeys`：在线渐进扫描统计各类型最大 key。
+- `MEMORY USAGE <key>`：精确查看单个 key 占用字节数。
+- `SLOWLOG`：高频出现全量集合查询命令通常是大 key 信号。
+
+**治理方式（核心思路：分割打散）**：
+
+| 方式 | 做法 | 适用类型 |
+| --- | --- | --- |
+| 结构改造 | 大 JSON 字符串按字段改存为 Hash，只读写所需字段 | 大 String |
+| 分桶散列 | `key:0` ~ `key:99`，按 `hash(field) % 100` 路由（不加 `{}`，避免 hash tag 把分桶聚回同一个槽） | 大 Hash / 大 Set |
+| 按时间分段 | `feed:20260801` 按天或按小时建独立 key | 大 List / 大 Zset |
+| 按业务维度分组 | 按业务前缀或类别分为多个独立集合 | 大 Set |
 
 # 持久化
 

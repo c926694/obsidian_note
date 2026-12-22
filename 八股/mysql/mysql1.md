@@ -16,7 +16,7 @@
 ## InnoDB 相比 MyISAM 优势在哪？
 
 1. **支持事务和 ACID** —— 可以 commit、rollback，数据一致性有保障
-2. **行级锁** —— 高并发写入时粒度更细，不像 MyISAM 锁表
+2. **行级锁** —— 高并发写入时锁粒度更小，不像 MyISAM 锁表
 3. **外键约束** —— 保证数据引用完整性
 4. **崩溃恢复** —— 通过 redo log 恢复未完成的事务，MyISAM 损坏后需要 `repair table`
 5. **聚簇索引** —— 索引和数据在一起，主键查询快
@@ -25,11 +25,11 @@
 
 | 范式               | 要求               | 举例                                |
 | ---------------- | ---------------- | --------------------------------- |
-| **1NF**（列不可分）    | 每个字段是原子值，不可再分    | 地址字段不应存"北京海淀"，应拆为省、市、区            |
-| **2NF**（行可区分）    | 有主键，且非主键字段完全依赖主键 | 订单表里存了商品价格，价格依赖商品 ID 不依赖订单 ID，应拆表 |
-| **3NF**（列不依赖非主键） | 不存在传递函数依赖        | 订单表里存了用户手机号（依赖用户 ID 不依赖订单 ID），应拆开 |
+| **1NF**（列不可分）    | 每个字段是原子值，不可再分    | 地址字段不应存"北京海淀"，应分为省、市、区            |
+| **2NF**（行可区分）    | 有主键，且非主键字段完全依赖主键 | 订单表里存了商品价格，价格依赖商品 ID 不依赖订单 ID，应分表 |
+| **3NF**（列不依赖非主键） | 不存在传递函数依赖        | 订单表里存了用户手机号（依赖用户 ID 不依赖订单 ID），应分开 |
 
-**日常开发不用严格遵守。** 通常做到 3NF 表会拆得很细，查询时需要大量 JOIN，性能差。实际开发中适当**反范式化**（冗余字段、宽表）以空间换时间更常见。
+**日常开发不用严格遵守。** 严格做到 3NF 会产生大量关联表，查询时需要频繁 JOIN，性能下降。实际开发中适当**反范式化**（冗余字段、宽表）以空间换时间更常见。
 
 ## 执行一条 SQL 语句，期间都发生了哪些事情？
 
@@ -57,136 +57,6 @@ flowchart LR
 4. **写 `redo log`（`PREPARED`）**：将本次页修改以顺序追加方式写入 redo log 并标记为 `PREPARED` 状态。
 5. **写 `binlog`**：Server 层将携带相同事务标识 `XID` 的变更事件写入 binlog 并刷入磁盘。
 6. **提交事务**：InnoDB 将 redo log 中对应记录标记为 `COMMITTED`，提交完成返回客户端；后台线程后续异步将 Buffer Pool 中的脏页刷回磁盘。
-
-# 事务
-
-## 什么是事务？事务四大特性 ACID
-
-事务是一组 SQL 操作，要么全部成功，要么全部失败回滚。四大特性：
-
-| 特性 | 含义 |
-|------|------|
-| **A**（原子性） | 事务不可分割，要么全做要么全不做。通过 undo log 实现回滚 |
-| **C**（一致性） | 事务前后数据状态一致，约束不被破坏。AID 保证了 C |
-| **I**（隔离性） | 并发事务互不干扰。通过锁和 MVCC 实现 |
-| **D**（持久性） | 事务提交后修改永久保存。通过 redo log 实现 |
-
-## 并发事务三大读问题与隔离级别对照
-
-并发事务在不加隔离时会引发三类数据异常，按严重程度递减：
-
-1. **脏读（Dirty Read）**：事务 A 读取了事务 B **尚未提交**的修改；一旦事务 B 回滚，事务 A 读到的是从未在数据库生效的数据。
-2. **不可重复读（Non-Repeatable Read）**：同一事务 A 内两次读取**同一条记录**，因为期间事务 B 修改该行并提交，导致两次读到的字段值不同。
-3. **幻读（Phantom Read）**：同一事务 A 内两次按**同一范围条件**查询，因为期间事务 B 插入或删除了符合条件的新行并提交，导致两次读到的结果行数不同。
-
-| 隔离级别 | 解决脏读 | 解决不可重复读 | 解决幻读 |
-| --- | :---: | :---: | :---: |
-| **READ UNCOMMITTED**（读未提交） | 否 | 否 | 否 |
-| **READ COMMITTED**（读已提交） | 是 | 否 | 否 |
-| **REPEATABLE READ**（可重复读，InnoDB 默认） | 是 | 是 | 纯快照读或纯当前读可避免，混用仍可能出现（见下文） |
-| **SERIALIZABLE**（可串行化） | 是 | 是 | 是 |
-
-## 可重复读隔离级别完全解决幻读了吗？
-
-没有完全解决，需要分情况说明：
-
-- **纯快照读（普通 `SELECT`）**：事务首次快照读生成 Read View 并全程复用，后续查询看不到其他事务新插入的行，不会出现幻读。
-- **纯当前读（`SELECT ... FOR UPDATE`、`UPDATE`、`DELETE`）**：事务一开始就通过当前读对扫描范围加上 Next-Key Lock（记录锁 + 间隙锁），阻止其他事务在范围内插入新行，不会出现幻读。
-
-**混用快照读与当前读时，依然会出现幻读，主要有两种场景：**
-
-1. **先快照读，再 `UPDATE`，再快照读**：
-
-```mermaid
-sequenceDiagram
-    participant A as 事务 A
-    participant B as 事务 B
-    A->>A: SELECT * FROM user WHERE age > 10（快照读，生成 Read View，得 3 行）
-    B->>B: INSERT INTO user(age=15) 并 COMMIT
-    A->>A: UPDATE user SET name='x' WHERE age > 10（当前读，修改 4 行，将新行 DB_TRX_ID 改为事务 A 的 ID）
-    A->>A: SELECT * FROM user WHERE age > 10（快照读，复用原 Read View，得 4 行）
-```
-
-这里 **`UPDATE` 不会刷新事务 A 的 Read View**。事务 A 之所以在最后一次快照读中看到了事务 B 新插入的那一行，是因为 `UPDATE` 走当前读命中了该行，并将其隐藏字段 `DB_TRX_ID` 改写为事务 A 自身的事务 ID（`creator_trx_id`）。随后快照读复用旧 Read View 时，根据“本事务自身修改的记录对自己可见”的规则，该行便出现在结果集中。
-
-2. **先快照读，再 `SELECT ... FOR UPDATE` 当前读**：首次快照读未加间隙锁，期间其他事务插入新行并提交后，后续当前读直接读取最新已提交版本，结果集也会多出新行。
-
-**工程规避**：在需要严格避免幻读的事务中，起始查询就使用 `SELECT ... FOR UPDATE` 走当前读并加 Next-Key Lock，避免在同一个事务内先快照读再转当前读。
-
-# MVCC
-
-MVCC（Multi-Version Concurrency Control，多版本并发控制）是 InnoDB 实现事务隔离级别的核心技术，底层就三板斧：**隐式字段 + undo log 版本链 + Read View 可见性判断**。
-
-**核心思想：** 每行数据维护多个版本，读不阻塞写，写不阻塞读。
-
-### 快照读和当前读
-
-**快照读：** 普通 `SELECT`，读的是事务开始时的快照，不加锁。
-
-```sql
-SELECT * FROM user WHERE id = 1;  -- 快照读，不加锁
-```
-
-**当前读：** 读取数据的最新版本，会加锁。
-
-```sql
-SELECT * FROM user WHERE id = 1 FOR UPDATE;  -- 当前读，加行锁
-SELECT * FROM user WHERE id = 1 LOCK IN SHARE MODE;
-UPDATE user SET name = 'B' WHERE id = 1;     -- 当前读
-DELETE FROM user WHERE id = 1;               -- 当前读
-```
-
-### 三个隐式字段
-
-InnoDB 的每行数据有三个隐藏字段：
-
-| 字段 | 作用 |
-|------|------|
-| `DB_TRX_ID` | 最近修改这行的事务 ID |
-| `DB_ROLL_PTR` | 指向 undo log 中该行上一个版本的指针（回滚指针） |
-| `DB_ROW_ID` | 隐式自增 ID，没有主键时 InnoDB 用它生成聚簇索引 |
-
-### `undo log` 与版本链
-
-每次执行 `UPDATE` 或 `DELETE` 修改某一行时，InnoDB 会先把修改前的旧记录写入 `undo log`，并让当前数据页中的 `DB_ROLL_PTR` 指向该旧版本。多次修改后，同一行的所有历史版本通过 `DB_ROLL_PTR` 串联成一条单向链表：
-
-```mermaid
-flowchart LR
-    C["当前数据页: name='C', DB_TRX_ID=103"] -->|DB_ROLL_PTR| B["undo log: name='B', DB_TRX_ID=102"]
-    B -->|DB_ROLL_PTR| A["undo log: name='A', DB_TRX_ID=101"]
-```
-
-### Read View
-
-Read View 是事务执行快照读时生成的"快照"，记录当前活跃事务的信息，决定当前事务能看到哪个版本。
-
-**四个核心字段：**
-
-| 字段 | 含义 |
-|------|------|
-| `m_ids` | 当前活跃（未提交）的事务 ID 列表 |
-| `min_trx_id` | `m_ids` 中最小的活跃事务 ID |
-| `max_trx_id` | 下一个要分配的事务 ID（即最大事务 ID + 1） |
-| `creator_trx_id` | 当前创建 Read View 的事务 ID |
-
-**可见性规则（按以下顺序依次判断该版本记录的 `DB_TRX_ID`）：**
-
-1. **`DB_TRX_ID == creator_trx_id`** → 可见（当前事务自己修改的版本）。
-2. **`DB_TRX_ID < min_trx_id`** → 可见（修改该版本的事务在生成 Read View 前早已提交）。
-3. **`DB_TRX_ID >= max_trx_id`** → 不可见（修改该版本的事务在生成 Read View 之后才开启）。
-4. **`min_trx_id <= DB_TRX_ID < max_trx_id`** → 检查 `DB_TRX_ID` 是否在 `m_ids` 列表中：
-   - 在 `m_ids` 中 → 不可见（生成 Read View 时该事务仍未提交）。
-   - 不在 `m_ids` 中 → 可见（生成 Read View 时该事务已经提交）。
-
-**如果当前版本不可见，则顺着 `DB_ROLL_PTR` 指向的 `undo log` 版本链继续检查上一版本，直到找到第一条可见的版本（或到达链尾返回空）。**
-
-### MVCC 如何区分 RC 与 RR 隔离级别
-
-两者底层复用完全相同的版本链与可见性规则，**唯一差异在于 Read View 的生成时机**：
-
-- **READ COMMITTED（读已提交）**：事务内**每次**执行快照读都重新生成一个 Read View，因此能够立即看到其他事务刚刚提交的最新版本（允许不可重复读）。
-- **REPEATABLE READ（可重复读）**：仅在事务内**第一次**执行快照读时生成 Read View，之后整个事务期间全程复用同一个 Read View，因此纯快照读始终看到一致的数据版本。
-
 
 # 日志
 
@@ -258,3 +128,130 @@ binlog 是 **Server 层**的逻辑日志，记录所有修改数据的操作，�
 | redo log 为 `PREPARED`，binlog 中**存在**该 `XID` 的完整记录 | **提交** | binlog 已完整持久化，从库会重放该事务，主库直接提交保持一致 |
 
 因此，崩溃恢复时判断一个 `PREPARED` 事务提交还是回滚的核心依据，在于 binlog 中是否存在对应 `XID` 的完整记录。通过两阶段提交，主库崩溃恢复结果与从库复制结果始终保持一致。
+
+# 事务与 MVCC
+
+## 什么是事务？事务四大特性 ACID
+
+事务是一组 SQL 操作，要么全部成功，要么全部失败回滚。四大特性：
+
+| 特性 | 含义 |
+|------|------|
+| **A**（原子性） | 事务不可分割，要么全做要么全不做。通过 undo log 实现回滚 |
+| **C**（一致性） | 事务前后数据状态一致，约束不被破坏。AID 保证了 C |
+| **I**（隔离性） | 并发事务互不干扰。通过锁和 MVCC 实现 |
+| **D**（持久性） | 事务提交后修改永久保存。通过 redo log 实现 |
+
+## 并发事务三大读问题与隔离级别对照
+
+并发事务在不加隔离时会引发三类数据异常，按严重程度递减：
+
+1. **脏读（Dirty Read）**：事务 A 读取了事务 B **尚未提交**的修改；一旦事务 B 回滚，事务 A 读到的是从未在数据库生效的数据。
+2. **不可重复读（Non-Repeatable Read）**：同一事务 A 内两次读取**同一条记录**，因为期间事务 B 修改该行并提交，导致两次读到的字段值不同。
+3. **幻读（Phantom Read）**：同一事务 A 内两次按**同一范围条件**查询，因为期间事务 B 插入或删除了符合条件的新行并提交，导致两次读到的结果行数不同。
+
+| 隔离级别 | 解决脏读 | 解决不可重复读 | 解决幻读 |
+| --- | :---: | :---: | :---: |
+| **READ UNCOMMITTED**（读未提交） | 否 | 否 | 否 |
+| **READ COMMITTED**（读已提交） | 是 | 否 | 否 |
+| **REPEATABLE READ**（可重复读，InnoDB 默认） | 是 | 是 | 纯快照读或纯当前读可避免，混用仍可能出现（见下文） |
+| **SERIALIZABLE**（可串行化） | 是 | 是 | 是 |
+
+## MVCC 多版本并发控制
+
+MVCC（Multi-Version Concurrency Control，多版本并发控制）是 InnoDB 实现事务隔离级别的核心技术，底层依靠三个核心组件：**隐式字段 + `undo log` 版本链 + Read View 可见性判断**，实现每行数据维护多个版本，使普通读不阻塞写、写不阻塞普通读。
+
+### 快照读和当前读
+
+**快照读：** 普通 `SELECT`，读的是事务开始时的快照，不加锁。
+
+```sql
+SELECT * FROM user WHERE id = 1;  -- 快照读，不加锁
+```
+
+**当前读：** 读取数据的最新版本，会加锁。
+
+```sql
+SELECT * FROM user WHERE id = 1 FOR UPDATE;  -- 当前读，加行锁
+SELECT * FROM user WHERE id = 1 LOCK IN SHARE MODE;
+UPDATE user SET name = 'B' WHERE id = 1;     -- 当前读
+DELETE FROM user WHERE id = 1;               -- 当前读
+```
+
+### 三个隐式字段
+
+InnoDB 的每行数据有三个隐藏字段：
+
+| 字段 | 作用 |
+|------|------|
+| `DB_TRX_ID` | 最近修改这行的事务 ID |
+| `DB_ROLL_PTR` | 指向 undo log 中该行上一个版本的指针（回滚指针） |
+| `DB_ROW_ID` | 隐式自增 ID，没有主键时 InnoDB 用它生成聚簇索引 |
+
+### `undo log` 与版本链
+
+每次执行 `UPDATE` 或 `DELETE` 修改某一行时，InnoDB 会先把修改前的旧记录写入 `undo log`，并让当前数据页中的 `DB_ROLL_PTR` 指向该旧版本。多次修改后，同一行的所有历史版本通过 `DB_ROLL_PTR` 串联成一条单向链表：
+
+```mermaid
+flowchart LR
+    C["当前数据页: name='C', DB_TRX_ID=103"] -->|DB_ROLL_PTR| B["undo log: name='B', DB_TRX_ID=102"]
+    B -->|DB_ROLL_PTR| A["undo log: name='A', DB_TRX_ID=101"]
+```
+
+### Read View
+
+Read View 是事务执行快照读时生成的快照视图，记录当前活跃事务的信息，决定当前事务能看到版本链中的哪个版本。
+
+**四个核心字段：**
+
+| 字段 | 含义 |
+|------|------|
+| `m_ids` | 当前活跃（未提交）的事务 ID 列表 |
+| `min_trx_id` | `m_ids` 中最小的活跃事务 ID |
+| `max_trx_id` | 下一个要分配的事务 ID（即最大事务 ID + 1） |
+| `creator_trx_id` | 当前创建 Read View 的事务 ID |
+
+**可见性规则（按以下顺序依次判断该版本记录的 `DB_TRX_ID`）：**
+
+1. **`DB_TRX_ID == creator_trx_id`** → 可见（当前事务自己修改的版本）。
+2. **`DB_TRX_ID < min_trx_id`** → 可见（修改该版本的事务在生成 Read View 前早已提交）。
+3. **`DB_TRX_ID >= max_trx_id`** → 不可见（修改该版本的事务在生成 Read View 之后才开启）。
+4. **`min_trx_id <= DB_TRX_ID < max_trx_id`** → 检查 `DB_TRX_ID` 是否在 `m_ids` 列表中：
+   - 在 `m_ids` 中 → 不可见（生成 Read View 时该事务仍未提交）。
+   - 不在 `m_ids` 中 → 可见（生成 Read View 时该事务已经提交）。
+
+**如果当前版本不可见，则顺着 `DB_ROLL_PTR` 指向的 `undo log` 版本链继续检查上一版本，直到找到第一条可见的版本（或到达链尾返回空）。**
+
+### MVCC 如何区分 RC 与 RR 隔离级别
+
+两者底层复用完全相同的版本链与可见性规则，**唯一差异在于 Read View 的生成时机**：
+
+- **READ COMMITTED（读已提交）**：事务内**每次**执行快照读都重新生成一个 Read View，因此能够立即看到其他事务刚刚提交的最新版本（允许不可重复读）。
+- **REPEATABLE READ（可重复读）**：仅在事务内**第一次**执行快照读时生成 Read View，之后整个事务期间全程复用同一个 Read View，因此纯快照读始终看到一致的数据版本。
+
+## 可重复读隔离级别完全解决幻读了吗？
+
+没有完全解决，需要结合上面的 Read View 与锁机制分情况说明：
+
+- **纯快照读（普通 `SELECT`）**：事务首次快照读生成 Read View 并全程复用，后续查询看不到其他事务新插入的行，不会出现幻读。
+- **纯当前读（`SELECT ... FOR UPDATE`、`UPDATE`、`DELETE`）**：事务一开始就通过当前读对扫描范围加上 Next-Key Lock（记录锁 + 间隙锁），阻止其他事务在范围内插入新行，不会出现幻读。
+
+**混用快照读与当前读时，依然会出现幻读，主要有两种场景：**
+
+1. **先快照读，再 `UPDATE`，再快照读**：
+
+```mermaid
+sequenceDiagram
+    participant A as 事务 A
+    participant B as 事务 B
+    A->>A: SELECT * FROM user WHERE age > 10（快照读，生成 Read View，得 3 行）
+    B->>B: INSERT INTO user(age=15) 并 COMMIT
+    A->>A: UPDATE user SET name='x' WHERE age > 10（当前读，修改 4 行，将新行 DB_TRX_ID 改为事务 A 的 ID）
+    A->>A: SELECT * FROM user WHERE age > 10（快照读，复用原 Read View，得 4 行）
+```
+
+这里 **`UPDATE` 不会刷新事务 A 的 Read View**。事务 A 之所以在最后一次快照读中看到了事务 B 新插入的那一行，是因为 `UPDATE` 走当前读命中了该行，并将其隐藏字段 `DB_TRX_ID` 改写为事务 A 自身的事务 ID（`creator_trx_id`）。随后快照读复用旧 Read View 时，命中 Read View 第一条规则 `DB_TRX_ID == creator_trx_id`，该行便出现在结果集中。
+
+2. **先快照读，再 `SELECT ... FOR UPDATE` 当前读**：首次快照读未加间隙锁，期间其他事务插入新行并提交后，后续当前读直接读取最新已提交版本，结果集也会多出新行。
+
+**工程规避**：在需要严格避免幻读的事务中，起始查询就使用 `SELECT ... FOR UPDATE` 走当前读并加 Next-Key Lock，避免在同一个事务内先快照读再转当前读。
