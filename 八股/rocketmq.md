@@ -238,26 +238,46 @@ sequenceDiagram
 
 ## 多个异步任务如何按顺序执行，失败后如何继续
 
-**场景。** 一个订单依次执行扣减库存、创建物流、增加积分、发送通知。每一步由不同 Worker 异步处理，前一步成功后才允许调度下一步。
+**核心设计思路**：由**状态机引擎（Engine）依据持久化状态逐级推进**——只有收到当前步骤的成功结果后，才触发下一步的执行指令。业务依赖由持久化状态机控制，因此使用普通消息即可保证执行顺序，无需把全部步骤塞进同一个顺序队列。
 
-| 组件                 | 职责                                               |
-| ------------------ | ------------------------------------------------ |
-| **Engine**         | 保存工作流及子任务状态，消费执行结果，调度下一步                         |
-| **Worker**         | 执行具体业务，保证业务操作幂等，发布执行结果                           |
-| **RocketMQ**       | 通过 `TASK_EXECUTE` 传递执行指令，通过 `TASK_RESULT` 传递业务结果 |
-| **MySQL + Outbox** | 将本地状态和待发送消息写入同一个事务，供提交后发送及重投时补发                  |
+| 组件 | 核心职责 |
+| --- | --- |
+| **Engine（编排引擎）** | 持久化主流程与子步骤状态，消费 `TASK_RESULT`，按步骤顺序调度下一步 |
+| **Worker（业务执行器）** | 消费 `TASK_EXECUTE`，以 `step_id` 幂等执行具体业务，发布 `TASK_RESULT` |
+| **RocketMQ** | 解耦指令下发（`TASK_EXECUTE`）与结果回传（`TASK_RESULT`） |
+| **MySQL + Outbox** | 将状态更新与待发消息绑定在同一本地事务内，防止提交状态后漏发消息 |
 
-**第一阶段：创建并调度。** Engine 创建主任务和子任务。用 `task_id` 标识流程，`step_id` 标识子任务，`step_no` 表示顺序，`(task_id, step_no)` 建立唯一约束。首个子任务标记为 `RUNNING`，其余保持 `PENDING`。这里的 `RUNNING` 表示执行指令已安排发送。状态变更与 `TASK_EXECUTE` 的 Outbox 记录一起提交。执行消息携带 `task_id`、`step_id`、`attempt` 和 `action`。
+### 正常推进链路
 
-**第二阶段：执行并反馈。** Worker 以 `step_id` 作为业务幂等键。对于本库操作，在同一个事务里通过唯一约束或条件更新取得执行资格，执行业务并保存 `TASK_RESULT` 的 Outbox 记录。提交后，在 `TASK_EXECUTE` 的消费回调中发送结果，收到 Broker 的成功确认后再 ACK 执行指令。收到重投时，已完成的业务直接跳过，按原事件 ID 补发尚未确认发送的结果。涉及第三方接口时，将同一个 `step_id` 作为幂等键传给对方，结果不明确时先查询或核对再决定是否重试。
+```mermaid
+sequenceDiagram
+    participant E as Engine（状态机 + Outbox）
+    participant MQ as RocketMQ
+    participant W as Worker（业务 + Outbox）
+    E->>E: 1. 同事务创建步骤（step1=RUNNING，其余=PENDING）并写 TASK_EXECUTE Outbox
+    E->>MQ: 2. 发送 TASK_EXECUTE(task_id, step_id, attempt, action)
+    MQ->>W: 3. 投递执行指令
+    W->>W: 4. 同事务以 step_id 幂等执行业务并写 TASK_RESULT Outbox
+    W->>MQ: 5. 发送 TASK_RESULT 成功后再 ACK TASK_EXECUTE
+    MQ->>E: 6. 投递执行结果
+    E->>E: 7. 同事务更新 step1=SUCCESS、step2=RUNNING 并写下一步 Outbox
+    E->>MQ: 8. 发送 step2 的 TASK_EXECUTE 成功后再 ACK TASK_RESULT
+```
 
-**第三阶段：接收结果并推进。** Engine 订阅 `TASK_RESULT`，按 `step_id` 和 `attempt` 匹配当前执行轮次。成功时，用条件更新将当前步骤标记为 `SUCCESS`，把下一步从 `PENDING` 改为 `RUNNING`，并在同一事务中写入执行 Outbox。最后一步成功时直接更新主任务状态。事务提交后发送下一条 `TASK_EXECUTE`，收到 Broker 的成功确认再 ACK 结果消息。重复结果只补发该结果已生成的待发送指令，旧轮次结果按状态校验处理。工作流根据 `TASK_RESULT` 推进。
+### 四个阶段的关键约束
 
-**第四阶段：失败与恢复。** 短暂失败可以让本地事务回滚，等待 RocketMQ 重新投递。同一次执行的消息重投保留原 `attempt`。明确结束本轮执行时，Worker 保存本轮失败结果并通过 Outbox 发布，重复收到同一轮指令时沿用已保存的结果。Engine 将当前子任务标记为 `FAILED`，后续步骤保持 `PENDING`。恢复时，只将失败步骤重新调度，增加 `attempt` 并保留原 `step_id`。执行消息进入 DLQ 时，按 `step_id` 和 `attempt` 核对结果并暂停仍未结束的流程，交由人工处理或按业务执行 Saga 补偿。
+1. **创建并调度**：用 `(task_id, step_no)` 唯一约束固化步骤顺序。首步置 `RUNNING`（表示已安排发送指令），其余保持 `PENDING`，与 `TASK_EXECUTE` 的 Outbox 记录同事务提交。首步由 HTTP 入口创建时，通过 CDC（或后台扫表补偿）可靠发布 Outbox。
+2. **执行并反馈**：Worker 以 `step_id` 为业务幂等键。本地数据库操作在同事务中通过唯一约束或条件更新抢占执行权，并写入 `TASK_RESULT` Outbox；提交后发送结果消息，收到 Broker 确认后再 ACK 入站指令。调用第三方接口时透传 `step_id` 作为幂等键，结果未知先反查再决定重试。
+3. **接收结果并推进**：Engine 按 `(step_id, attempt)` 匹配当前轮次。条件更新当前步为 `SUCCESS`、下一步由 `PENDING` 改为 `RUNNING`，同事务写入下一步 Outbox；若是最后一步则更新主任务完成。事务提交后发完下一条指令再 ACK 结果消息。
+4. **失败与断点恢复**：
+   - **可重试短暂异常**：回滚本地事务不 ACK，由 RocketMQ 原样重投（保持原 `attempt`）。
+   - **业务明确失败**：Worker 持久化本轮失败结果并发布 `TASK_RESULT`，Engine 将当前步标为 `FAILED`，后续步骤维持 `PENDING` 不推进。
+   - **从失败点继续**：恢复时仅重新调度 `FAILED` 步骤，保留原 `step_id` 并将 `attempt + 1`，旧轮次的迟到结果会被 `(step_id, attempt)` 校验直接忽略。若消息耗尽重试进入 DLQ，按 `(step_id, attempt)` 核对实际状态后人工介入或触发 Saga 补偿。
 
-**消息怎么恢复发送？** 消费回调发送失败时返回消费失败，RocketMQ 重投入站消息后，按原入站事件 ID 定位待发记录并补发。首个任务如果由 HTTP 等入口直接创建，需要独立的可靠触发方式，例如用 CDC 读取已提交的 Outbox 插入事件。重投耗尽时，通过 DLQ 排查和补发。
+### 为什么这套设计既不丢消息也不怕重复
 
-**是否需要 Message Group？** 普通消息即可。Engine 收到当前步骤的成功结果后才安排下一步，因此业务依赖由持久化状态和调度条件保证。Message Group 可用于有独立 FIFO 投递要求的场景。
+- **不漏发**：每次状态变更与下一条待发消息都在同一个数据库事务提交，且必须等出站消息收到 Broker 成功确认后才 ACK 入站消息；发送失败时靠入站消息重投定位 `PENDING` Outbox 补发。
+- **不重复执行**：Worker 用 `step_id` 幂等去重，Engine 用条件状态更新与 `attempt` 过滤重复或旧轮次结果，收到重复消息时跳过业务、仅补发尚未确认发出的下游 Outbox。
 
 ## Outbox 和 Inbox 怎么设计
 

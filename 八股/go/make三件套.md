@@ -22,58 +22,53 @@ type slice struct {
    - 当 `oldCap >= 256` 时，循环按平滑公式递增：`newCap += (newCap + 3*256) / 4`，直到 `newCap >= newLen`（增长比例从 2 倍平滑过渡到接近 1.25 倍）。
 3. **内存对齐（`roundupsize`）**：算出逻辑容量后，再按元素字节大小对照 Go 内存分配器的 size class 规格向上取整，最终得到的容量可能略大于公式计算值。
 
-## 切片截取
+## 切片截取与函数传参的行为逻辑
 
-**从一个切片截取出另一个切片，修改新切片的值会影响原来的切片内容吗?**
+把切片截取和函数传参放在一起看，核心只有一条规则：**切片本身是包含 `(array, len, cap)` 三个字段的 24 字节结构体，赋值与传参都是对这三个字段的值拷贝，拷贝后两个切片的 `array` 指针指向同一个底层数组**。
 
-在截取完之后，如果新切片没有触发扩容，则修改切片元素会影响原切片，如果触发了扩容则不会。
+由此可以直接推导出所有常见行为：
 
-## slice作为函数参数传递
-
-go里面一切都是值类型
-
-**当slice作为函数参数****值传递,函数形参是slice结构体,是值类型，**是对传入切片的值拷贝**
-
-但是**结构体字段的数组是指针类型**,因此两者**共用同一个底层数组**,形参修改底层数组也会影响
-
-传入的切片
-
-**如果传入的是slice指针**,那么形参是指针,能够影响原切片字段
+1. **修改已有索引的元素（`s[i] = x`）**：只要未发生扩容，新旧切片共享同一块底层数组内存，修改元素会互相影响；若一方 `append` 触发扩容，底层数组会重新分配并拷贝，之后双方指向不同数组，修改互不影响。
+2. **函数内 `append` 是否对调用方可见**：
+   - 传切片值（`func f(s []int)`）：形参的 `len` 和 `cap` 是独立副本。即使函数内 `append` 没有触发扩容、确实把新元素写入了原底层数组，调用方的 `len` 依然没有增加，看不到新增元素；如果触发了扩容，形参的 `array` 指针指向了新数组，调用方更看不到。
+   - 需要修改调用方的长度或底层数组指向时，必须返回新切片（`s = append(s, x)`）或传入切片指针 `*[]int`。
 
 # Map
 
-## 底层结构
+## 底层结构与关键设计原因
 
-map的就是一个hmap的结构。Go Map的底层实现是一个哈希表。它在运行时表现为一个**指向****`hmap`****结构体的指针**，`hmap`中记录了**桶数组指针****`buckets`**、**溢出桶指针**以及**元素个数等字段**。每个桶是一个**`bmap`****结构体**，**能存储8个键值对和8个****`tophash`**，并有指向下一个溢出桶的指针`overflow`。为了内存紧凑，`bmap`中采用的是先存8个键再存8个值的存储方式。
+Go 的 `map` 在运行时是一个指向 `hmap` 结构体的指针，底层采用**数组 + 桶链表（拉链法）**的哈希表结构：
 
-**桶数组指针指向[]bmap,每个bmap存储8个kv**
+- **`hmap` 头部**：记录元素总数 `count`、桶数量对数 `B`（桶数组长度为 `2^B`）、哈希种子 `hash0`、当前桶数组指针 `buckets`、扩容期间的旧桶数组指针 `oldbuckets` 及迁移进度 `nevacuate`。
+- **`bmap` 桶结构**：每个桶存放 **8 组键值对**、对应的 **8 个 1 字节 `tophash`**，以及指向下一个溢出桶的指针 `overflow`。
 
-**当bmap满了后，会生成溢出桶连在当前桶的后面**
+**两个关键底层设计原因**：
 
-```Go
-// A header for a Go map.
+1. **为什么桶内先连续存 8 个 key、再连续存 8 个 value？**  
+   如果按 `key1, val1, key2, val2` 交替存放，对于 `map[int8]int64` 这类 key 与 value 字节对齐要求差异大的类型，每对元素之间都会插入 7 字节内存对齐填充。把 8 个 key 放一起、8 个 value 放一起，可以彻底消除键值对之间的对齐空洞，显著节省内存。
+2. **为什么额外存 8 个 `tophash`（哈希值的高 8 位）？**  
+   查找 key 时，先用哈希值的低 `B` 位定位目标桶，然后在桶内先逐个比对 1 字节的 `tophash`：不相等直接跳过，只有 `tophash` 相等时才去做昂贵的完整 key 相等比较（如长字符串比对），大幅加速桶内查找。
+
+```go
 type hmap struct {
-   count     int // map中元素个数
-   flags     uint8 // 状态标志位，标记map的一些状态
-   B         uint8  // 桶数以2为底的对数，即B=log_2(len(buckets))，比如B=3，那么桶数为2^3=8
-   noverflow uint16 //溢出桶数量近似值
-   hash0     uint32 // 哈希种子
-
-   buckets    unsafe.Pointer // 指向buckets数组的指针
-   oldbuckets unsafe.Pointer // 是一个指向buckets数组的指针，在扩容时，oldbuckets 指向老的buckets数组(大小为新buckets数组的一半)，非扩容时，oldbuckets 为空
-   nevacuate  uintptr        // 表示扩容进度的一个计数器，小于该值的桶已经完成迁移
-
-   extra *mapextra // 指向mapextra 结构的指针，mapextra 存储map中的溢出桶
+	count      int            // 当前元素总数
+	flags      uint8          // 状态标志位（用于检测并发写）
+	B          uint8          // 桶数量为 2^B
+	noverflow  uint16         // 溢出桶数量近似值
+	hash0      uint32         // 哈希种子（防哈希碰撞攻击）
+	buckets    unsafe.Pointer // 指向当前 []bmap 桶数组
+	oldbuckets unsafe.Pointer // 扩容时指向旧 []bmap 桶数组，非扩容时为 nil
+	nevacuate  uintptr        // 扩容迁移进度，编号小于该值的旧桶已完成迁移
+	extra      *mapextra      // 保存预分配及正在使用的溢出桶指针，辅助 GC
 }
 ```
 
-## map遍历顺序
+## 为什么 map 遍历顺序是随机的
 
-Go语言里Map的遍历是**完全随机的**，并没有固定的顺序。map每次遍历,都会**从一个随机值序号的桶开始**
+1. 扩容搬迁会改变键值对所在的桶位置，map 本身就不承诺固定顺序。
+2. 为了防止业务代码误依赖某种固定遍历顺序，Go 运行时在每次 `range` 遍历前，故意生成一个随机起始桶编号和随机桶内起始槽位，保证遍历结果随机。
 
-## map实现顺序读取
-
-将map的key收集到slice中，并对slice排序，然后遍历slice并对key取value
+需要按序输出时，将全部 key 提取到 slice 中排序后再逐个取值：
 
 ```Go
 func main() {
@@ -180,62 +175,42 @@ type hchan struct {
 
 ![](https://wcncb0zsg1fn.feishu.cn/space/api/box/stream/download/asynccode/?code=MzBjNWIzOGU5MDRkYWY1ZWMxYjY3OGVhYWRkNmEyMzFfMWZsN3RNYVhhRnBDZTZrejlOcFhkbWJIRDNvNjdoUU5fVG9rZW46VWZPTmJJWUx0b1JQTDh4N0ZGT2NOckhjbjBiXzE3ODI4MzM5NTg6MTc4MjgzNzU1OF9WNA&add_watermark=true&scene_type=CCM)
 
-## 发送数据
+## 发送与接收的执行路径
 
-向channel发送数据的整个过程都会在**mutex**保护下进行，保证并发安全。会经历几个关键步骤：
+所有发送与接收操作都在 `hchan.lock` 互斥锁保护下按“**优先直接交接 → 其次操作环形缓冲区 → 最后入队挂起**”三条路径依次执行：
 
-1. 首先是**检查是否有等待的接收者**。如果`recvq`队列不为空，说明有goroutine在等待接收数据，这时会直接把**数据传递给等待的接收者**，**跳过缓冲区**，这是最高效的路径。**同时会唤醒对应的goroutine继续执行**。
-    
-2. 如果**没有等待接收者**，对于有缓冲 channel 就**尝试写入缓冲区**。检查 `qcount < dataqsiz`，有空位则将数据复制到 `buf[sendx]`，然后更新 `sendx` 与 `qcount`（无缓冲 channel 的 `dataqsiz` 为 0，直接进入下一步阻塞）。
-    
-3. 当**无缓冲区或缓冲区已满时需要阻塞等待**。创建一个 `sudog` 结构体**包装当前 goroutine 和要发送的数据**，加入到 `sendq` 等待队列中，然后调用 `gopark` 让当前 goroutine 进入阻塞状态，让出执行权给其他 goroutine。
-    
+### 发送数据（`ch <- v`）
+1. **已关闭检查**：向已关闭的 channel 发送数据直接触发 `panic`。
+2. **直接交接（最快路径）**：若 `recvq` 中有正在等待的接收者，出队一个 `sudog`，直接把数据拷贝到接收者目标地址并唤醒该 goroutine，**跳过缓冲区减少一次内存拷贝**。
+3. **写入环形缓冲区**：若没有等待接收者且是有缓冲 channel 未满（`qcount < dataqsiz`），将数据写入 `buf[sendx]`，递增 `sendx`（环绕取模）与 `qcount`。
+4. **阻塞挂起**：无缓冲（`dataqsiz == 0`）或缓冲区已满时，把当前 goroutine 与待发送数据封装成 `sudog` 加入 `sendq`，调用 `gopark` 释放锁并挂起，等待后续接收者取走数据并唤醒自己。
 
-被唤醒后继续执行。当有接收者从 channel 读取数据后，会从 `sendq` 中唤醒一个等待的发送者，被唤醒的 goroutine 会完成数据发送并继续执行。
+### 接收数据（`v, ok := <-ch`）
+1. **已关闭且缓冲区为空**：立即返回元素零值与 `ok = false`（若缓冲区仍有残留数据，继续正常读出并返回 `ok = true`，直到清空后才返回 `false`）。
+2. **有等待发送者（`sendq` 非空）**：
+   - 无缓冲 channel：直接从队头发送者的 `sudog` 拷贝数据并唤醒对方。
+   - 有缓冲 channel（此时缓冲区必满）：为了严格保持先进先出（FIFO），先取出队头元素 `buf[recvx]` 返回给当前接收者，再把队头发送者的数据填入该空位，推进 `recvx` 和 `sendx` 后唤醒发送者。
+3. **从缓冲区读取**：若 `sendq` 为空且 `qcount > 0`，从 `buf[recvx]` 取出数据并更新 `recvx` 与 `qcount`。
+4. **阻塞挂起**：缓冲区为空时，将当前 goroutine 封装为 `sudog` 加入 `recvq`，调用 `gopark` 挂起等待发送者唤醒。
 
-向已关闭的 channel 发送数据会直接触发 `panic`。
+## channel 引起的内存泄漏
 
-## 读取数据
+channel 本身不会导致泄漏，常见内存泄漏源于**阻塞在 channel 上永远无法唤醒的 goroutine**：例如接收协程等待一个无人写入也无人关闭的 channel，或发送协程阻塞在无人消费的 channel 上。只要 goroutine 处于阻塞态，运行时会持续保留其自身及引用到的全部变量，无法被 GC 回收。
 
-从channel读取数据也有几个关键步骤：
-
-1. 首先**检查是否有等待的发送者**。如果`sendq`队列不为空，说明有goroutine在等待发送数据。对于无缓冲channel，会直接从发送者那里接收数据；对于有缓冲channel，会先从缓冲区取数据，然后把等待发送者的数据放入缓冲区，这样保持FIFO顺序。
-    
-2. 如果**没有等待发送者**，**尝试从缓冲区读取**。检查`qcount > 0`，如果缓冲区有数据，就从`buf[recvx]`位置取出数据，然后更新`recvx`索引和`qcount`计数。这是缓冲区有数据时的正常路径。
-    
-
-**缓冲区为空时需要阻塞等待**。创建`sudog`结构体包装当前goroutine，加入到`recvq`等待队列，调用`gopark`进入阻塞状态。当有发送者写入数据时会被唤醒继续执行。
-
-从已关闭channel读取有特殊处理。如果channel已关闭且缓冲区为空，会返回零值和false标志；如果缓冲区还有数据，可以正常读取直到清空。这就是为什么`v, ok := <-ch`中的ok能判断channel状态的原因。
-
-## 读已关闭的ch
-
-从一个有缓冲的 channel 里读数据，当 channel 被关闭，依然能读出有效值。只有当返回的 ok 为 false 时，读出的数据才是无效的。
-
-## channel内存泄漏
-
-Channel引起内存泄漏最常见的是**引起goroutine泄漏**从而导致的**间接内存泄漏**，当goroutine阻塞在channel操作上永远无法退出时，**goroutine本身和它引用的所有变量都无法被GC回收**。比如一个goroutine在等待接收数据，但发送者已经退出了，这个接收者就会永远阻塞下去。或者select语句使用不当，在没有default分支的select中，如果所有case都无法执行，goroutine会永远阻塞。出现内存泄漏
-
-## channel 关闭
+## channel 关闭规则
 
 - **运行时触发 `panic`**：重复关闭已关闭的 channel、关闭 `nil` channel、向已关闭的 channel 发送数据。
 - **编译期直接报错**：关闭只读 channel（`<-chan T`），在编译阶段即被拒绝，无法通过编译。
 
-## Select
+## `select` 多路复用执行机制
 
-select是Go语言专门为**channel操作**设计的**多路复用控制结构**，类似于网络编程中的select系统调用。
+`select` 用于在单个 goroutine 中同时监听多个 channel 的读写就绪事件，底层执行分为三步：
 
-核心作用是**同时监听多个channel操作**。当有多个channel都可能有数据收发时，select能够**选择其中一个可执行的case**进行操作，而**不是按顺序逐个尝试**。比如**同时监听数据输入、超时信号、取消信号**等。
+1. **乱序轮询全部非 `nil` case**：运行时先对所有 case 生成随机轮询顺序，避免靠前的 case 长期抢占导致其他 case 饥饿；命中任意一个立即就绪的 channel 即执行对应分支并结束。
+2. **执行 `default` 或同时挂入多个等待队列**：若所有 case 均未就绪，存在 `default` 则立刻执行 `default`（非阻塞）；没有 `default` 时，将当前 goroutine 封装为 `sudog` **同时加入所有非 `nil` case 对应 channel 的 `sendq`/`recvq` 队列**，随后调用 `gopark` 挂起。
+3. **唤醒与清理**：一旦其中任意一个 channel 就绪并唤醒当前 goroutine，运行时立刻把该 goroutine 从其余 channel 的等待队列中摘除，继续执行被选中的分支。
 
-## select执行机制
-
-**Case 的执行时机指的是channel不阻塞(有ch读或写),如果case的channel都阻塞，那么select也就阻塞，直到有case匹配上,然后select执行完毕**
-
-select的执行机制是**随机选择**。Go会从**多个case之间随机选择**一个进行匹配，这避免了饥饿问题。如果没有case能执行就会执行default，如果没有default，**当前goroutine会阻塞等待,直到有case匹配**
-
-**case data := <-ch(nil) ,读nil ch会使case失效,select不会去匹配**
-
-让case失效进而实现select阻塞可以减少cpu空转
+**利用 `nil` channel 禁用分支**：读写 `nil` channel 在 `select` 中会被直接忽略（永不就绪）。当某个输入 channel 被关闭后，将其变量置为 `nil` 可使对应 case 失效，避免持续读出零值造成 CPU 空转。
 
 ```Go
 select {
