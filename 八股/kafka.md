@@ -15,7 +15,7 @@
 
 **Producer** — 发送确认：`acks=0`（不确认）、`acks=1`（Leader 确认）、`acks=all`（ISR 全部确认）；分区策略：轮询、key 哈希、自定义；幂等与事务：`enable.idempotence=true` + `transactional.id` 实现精确一次语义（EOS）
 
-**Broker** — 无状态设计（不维护消费者 offset，由 Consumer 自行提交到 `__consumer_offsets`）；高性能得益于顺序写磁盘 + Page Cache + 零拷贝（`sendfile`）+ 批量压缩；每个 Broker 可承载数千个 Partition
+**Broker** — 有状态存储节点（本地磁盘持久化 Partition 日志段与副本状态；不维护消费者内存态进度，由 Consumer 将 offset 提交至内部 Topic `__consumer_offsets`）；高性能得益于顺序写磁盘 + Page Cache + 零拷贝（`sendfile`）+ 批量压缩；每个 Broker 可承载数千个 Partition
 
 **Consumer & Consumer Group** — Pull 模型主动拉取，无背压问题；Rebalance 在组成员/分区变更时触发，`static group membership` 可缓解重平衡风暴；Offset 提交分自动（可能重复消费）与手动（精确控制）
 
@@ -54,13 +54,13 @@
 ④ Socket→网卡(DMA)               // 异步 DMA 写
 ```
 
-**零拷贝 sendfile**
-```
-① 磁盘→PageCache(用户态→内核态)   // sendfile + DMA 读
-② PageCache→Socket(CPU描述符)     // 无切换
-③ Socket→网卡(DMA)               // 异步 DMA 写
-```
-省去 2 次全量 CPU 拷贝 + 2 次上下文切换。
+**零拷贝 `sendfile`（配合网卡 Scatter-Gather DMA）**
+1. 磁盘 → Page Cache（`sendfile` 触发一次用户态到内核态切换，DMA 读取）
+2. Page Cache → Socket Buffer（内核仅写入数据在 Page Cache 中的内存地址与长度描述符，无 CPU 数据拷贝）
+3. Page Cache → 网卡（网卡 DMA 引擎依据 Socket Buffer 中的描述符直接从 Page Cache 读取数据发送）
+4. `sendfile` 返回（一次内核态到用户态切换）
+
+相比传统 `read` + `write`，省去 2 次全量 CPU 数据拷贝与 2 次上下文切换。
 
 3. **批量处理** — 生产端：消息攒批发送（batch.size / linger.ms），减少网络往返。消费端：fetch.min.bytes 批量拉取。服务端：日志分段（Segment）批量清理。压缩也在批次级别做，压缩率更高。
 
@@ -93,7 +93,7 @@ Kafka 采用"生产推送、消费拉取"的混合模型，核心原则是**消�
 1. Consumer 定期向 Broker 发送 FetchRequest，告知要拉取的 offset
 2. Broker 查询对应 Partition 数据，一次性返回（受 fetch.min.bytes / fetch.max.bytes 控制）
 3. Consumer 处理完一批后，提交 offset，继续下一轮拉取
-4. 如果没新数据 → Broker 不立即返回，keep请求（`fetch.wait.max.ms`）→ 减少空轮询
+4. 如果没新数据 → Broker 不会立即返回空响应，挂起请求直到有足够数据或达到 `fetch.max.wait.ms` → 减少空轮询
 
 这套设计让 Consumer 可以"吃饱了再吃下一口"，Broker 只管存数据，不用操心下游消化能力。
 
@@ -168,35 +168,35 @@ Consumer Group 中 **Partition 所有权重新分配**的过程，本质是消�
 - Consumer **超时**（`session.timeout.ms` 内没发心跳，被判定宕机）
 - **Partition 数变更**（Topic 扩容）
 
-**流程（Eager Rebalance，旧版默认）**：
-Coordinator重新选举leader,分配partition
-```
-           Group Coordinator（某个 Broker）
-                     │
-Consumer-1 加入 ────→│ 感知到成员变更
-                     ├─ ① 所有 Consumer 停止消费（Stop The World!）
-                     ├─ ② 收回所有 Partition 分配
-                     ├─ ③ 重新分配
-  ←─────────────────│─ Consumer-1 → Partition-0,1
-  ←─────────────────│─ Consumer-2 → Partition-2,3
-  ←─────────────────│─ Consumer-3 → Partition-4,5
-                     │ 恢复消费
+**流程（Classic 消费组协议：`JoinGroup` + `SyncGroup`）**：
+
+```mermaid
+sequenceDiagram
+    participant C as Consumer 成员
+    participant GC as Group Coordinator（Broker）
+    participant GL as Group Leader（某个 Consumer）
+    C->>GC: 1. 发送 JoinGroup（上报订阅信息与分配策略）
+    GC->>GL: 2. 选出 Group Leader，下发全组成员列表
+    GC-->>C: 返回成员确认（不含分配方案）
+    GL->>GL: 3. Group Leader 在客户端本地计算 Partition 分配方案
+    GL->>GC: 4. 发送 SyncGroup（携带完整分配方案）
+    C->>GC: 4. 发送 SyncGroup（载荷为空，等待分配结果）
+    GC-->>C: 5. SyncGroup 响应下发各自负责的 Partition
+    GC-->>GL: 5. SyncGroup 响应确认生效
 ```
 
-**问题**：
-- **Stop The World** — 重平衡期间所有 Consumer 暂停消费，导致消费延迟 spike
-- **重复消费** — Partition 换人后，新 Consumer 从上次提交的 offset 开始，未及时提交的消息被重复处理
+**关键分工**：Broker 端的 Group Coordinator 负责成员管理与协调转发，**具体的 Partition 分配方案由被选为 Group Leader 的 Consumer 在客户端计算**。
+
+**Eager Rebalance 的问题**：
+- **全局暂停消费（Stop The World）**：旧版 Eager 协议在重平衡开始前会收回全部 Consumer 手中的 Partition，导致整个消费组停顿。
+- **重复消费**：Partition 切换归属后，新 Consumer 从上一次已提交的 offset 开始消费，未及时提交的消息会被重复处理。
 
 **优化方案**：
 
-1. **Static Group Membership**（`group.instance.id` 固定成员 ID）
-   - Consumer 重启后仍被视为"同一个成员"，不触发 Rebalance
-   - 适用于长时间运行的有状态消费者
-
-2. **Cooperative Rebalance**（新版增量协作式）
-   - 不 Stop The World，分几轮逐步迁移 Partition
-   - Consumer 先释放部分 Partition → 新 Consumer 接手 → 继续释放 → 直到平衡
-   - 每轮只有少数 Partition 被暂停，大部分照常消费
+1. **Static Group Membership**（配置固定的 `group.instance.id`）
+   - Consumer 在会话超时窗口内短暂重启时仍保留原成员身份，不触发 Rebalance。
+2. **Cooperative Rebalance**（`CooperativeStickyAssignor` 增量协作式重平衡）
+   - 分多轮逐步迁移少量受影响的 Partition，每轮只暂停需要转移的分区，其余分区照常消费，消除全组停顿。
 
 ## Kafka vs RabbitMQ vs RocketMQ
 
@@ -271,9 +271,7 @@ Consumer-1 加入 ────→│ 感知到成员变更
 
 - **幂等消费** — 业务层做去重。消息带上唯一 ID（业务主键 / UUID），消费前查是否处理过。这是最推荐的做法
   - 例：订单消息用 `order_id` 去重，已处理过的直接跳过
-- **事务 + 精确一次** — Consumer 端开启事务，消息处理和 offset 提交在同一个事务里
-  - `isolation.level=read_committed`，配合 `enable.auto.commit=false` 手动控制
-  - 性能开销大，只有对重复极其敏感的场景才用
+- **Kafka 事务 + 精确一次语义（EOS）**：适用于 **`Consume → Transform → Produce`**（读取上游 Topic、处理后写入下游 Topic）的 Kafka 内部闭环。由事务型 Producer 通过 `sendOffsetsToTransaction()` 将下游消息写入与上游 Consumer 的 `__consumer_offsets` 提交绑定在同一事务内，下游消费者配置 `isolation.level=read_committed`。如果业务需要写外部数据库（如 MySQL），Kafka 事务无法覆盖数据库，仍需依赖业务幂等。
 
 **面试一句话**：重复消费无法根除（一定会发生），靠**幂等消费**在业务层去重才是最务实的手段。
 
@@ -298,9 +296,9 @@ Consumer-1 加入 ────→│ 感知到成员变更
 | 适用 | 绝大多数业务（按订单/用户路由） | 极少数全局严格有序（如 binlog） |
 
 **常见坑**：
-- `max.in.flight.requests.per.connection=1` — 0.11 之前防乱序用，幂等开启后不需要
-- Consumer 多线程处理同一 Partition — 拉取有序但处理乱序，要保序只能单线程
-- Rebalance 换人 — 新 Consumer 从提交的 offset 开始，中间可能有乱序
+- Producer 开启幂等（`enable.idempotence=true`）后，Broker 通过 Producer ID 与序列号保证单连接并发请求（`max.in.flight.requests.per.connection <= 5`）在重试时仍严格有序。
+- Consumer 多线程并发处理同一 Partition 的消息会导致处理完成顺序错乱，保序消费需在同一 Partition 维度串行处理（或按业务键哈希分发到固定工作协程）。
+- Rebalance 切换期间，未及时提交 offset 可能导致重复投递或短暂乱序。
 
 **为什么多分区无法全局有序**：
 
@@ -343,9 +341,9 @@ Producer 发 A 和 B 到不同 Partition，网络延迟、batch 攒批、重试�
 
 | 场景                   | 解决方案                                                                                          |
 | -------------------- | --------------------------------------------------------------------------------------------- |
-| **Producer 重试乱序**    | 开启幂等（`enable.idempotence=true`），**序列号机制**保证重试不会乱序，不需要设 `max.in.flight.requests=1`             |
-| **多线程发乱序**           | 保证同 key 进同 Partition；若同 Partition 内也要保序，Producer 端按 key 串行发送(设置Sync:false)或用同步 `send().get()` |
-| **Consumer 多线程处理乱序** | 同一 Partition 只能单线程处理,即一个consumer+一个goroutine                                                  |
+| **Producer 重试乱序**    | 开启幂等（`enable.idempotence=true`），Broker 基于序列号机制保证并发在途请求（`<= 5`）重试不乱序 |
+| **多线程发乱序**           | 保证同 key 进入同一 Partition；同一 key 的消息由生产端串行发送或等待前一条同步发送（`send().get()`）确认后再发下一条 |
+| **Consumer 多线程处理乱序** | 同一 Partition 的消息保持单线程/单协程串行处理，或按业务 key 哈希路由到固定顺序队列 |
 
 # 消息堆积
 
