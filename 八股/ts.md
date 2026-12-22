@@ -6,8 +6,9 @@ JavaScript 是单线程语言，一次只能执行一段代码。事件循环（
 
 - **调用栈（Call Stack）**：后进先出，执行同步代码。栈为空时事件循环才会取出任务执行。
 - **任务队列**：存放等待执行的回调，分为两类。
-  - **宏任务（Macrotask）**：`script` 整体代码、`setTimeout`、`setInterval`、`setImmediate`、I/O、`MessageChannel`、UI 渲染。
+  - **宏任务（Macrotask）**：`script` 整体代码、`setTimeout`、`setInterval`、`setImmediate`、I/O、`MessageChannel`。
   - **微任务（Microtask）**：`Promise.then/catch/finally`、`queueMicrotask`、`MutationObserver`、`async/await` 后续部分、Node 的 `process.nextTick`。
+  - **UI 渲染**：属于事件循环在清空微任务队列之后触发的独立渲染阶段，不属于宏任务队列。
 
 ## 执行流程
 
@@ -61,9 +62,9 @@ Promise.resolve().then(() => console.log('3')); // 微任务
 
 console.log('4');
 
-// 输出顺序：1 A 4 3 B 2
+// 输出顺序：1 A 4 B 3 2
 ```
 
-解释：`foo()` 被调用时先同步打印 `A`，遇到 `await` 后暂停函数，把后续代码 `console.log('B')` 注册为微任务并立即返回。接着同步打印 `4`。微任务队列此时顺序为 `foo` 的续体、`then` 的 `3`，所以先打印 `B` 再打印 `3`。最后处理宏任务打印 `2`。
+解释：`foo()` 被调用时先同步打印 `A`，遇到 `await Promise.resolve()` 时直接复用该 Promise 并把后续代码 `console.log('B')` 注册为微任务，随后立即返回。接着 `Promise.resolve().then(...)` 注册第二个微任务，再同步打印 `4`。微任务队列按先进先出顺序依次执行，先打印 `B` 再打印 `3`。最后处理宏任务打印 `2`。
 
 注意：`await` 后面即使跟的是普通值（如 `await 1`），`await` 之后的部分依然会被包装成微任务，需要等当前同步代码执行完才会继续。

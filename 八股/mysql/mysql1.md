@@ -143,28 +143,30 @@ UPDATE user SET name = '张三' WHERE id = 1;
 
 ## 可重复读隔离级别完全解决幻读了吗？
 
-**快照读（普通 SELECT）✅ 完全解决幻读** —— 读的是事务开始时的快照，其他事务插入的新行不可见。
+没有完全解决，需要分情况说明：
 
-**当前读（SELECT ... FOR UPDATE、UPDATE、DELETE）✅ 完全解决幻读** —— 用 Next-Key Lock 锁住范围和间隙，阻止插入。
+- **纯快照读（普通 `SELECT`）**：事务首次快照读生成 Read View 并全程复用，后续查询看不到其他事务新插入的行，不会出现幻读。
+- **纯当前读（`SELECT ... FOR UPDATE`、`UPDATE`、`DELETE`）**：事务一开始就通过当前读对扫描范围加上 Next-Key Lock（记录锁 + 间隙锁），阻止其他事务在范围内插入新行，不会出现幻读。
 
-**但如果开发不规范的用法，还是可能遇到类似幻读的现象：**
+**混用快照读与当前读时，依然会出现幻读，主要有两种场景：**
 
-```
-事务 A                       事务 B
-│                            │
-│ SELECT * FROM user WHERE   │
-│ age > 10 → 3 条（快照读）    │
-│                            │ INSERT age=15
-│                            │ COMMIT
-│ UPDATE user SET name='x'   │
-│ WHERE age > 10             │
-│ （当前读，影响 4 条）         │
-│ SELECT * FROM user WHERE   │
-│ age > 10 → 4 条（快照读？）  │ ← 看到 4 条，因为 UPDATE
-│                            │   刷新了快照
+1. **先快照读，再 `UPDATE`，再快照读**：
+
+```mermaid
+sequenceDiagram
+    participant A as 事务 A
+    participant B as 事务 B
+    A->>A: SELECT * FROM user WHERE age > 10（快照读，生成 Read View，得 3 行）
+    B->>B: INSERT INTO user(age=15) 并 COMMIT
+    A->>A: UPDATE user SET name='x' WHERE age > 10（当前读，修改 4 行，将新行 DB_TRX_ID 改为事务 A 的 ID）
+    A->>A: SELECT * FROM user WHERE age > 10（快照读，复用原 Read View，得 4 行）
 ```
 
-但严格来说这不叫幻读，因为 MySQL 的 REPEATABLE READ 实现中，`UPDATE` 会刷新当前事务的快照版本。**标准的 SQL 语义下，InnoDB 的 REPEATABLE READ 不会出现幻读。**
+这里 **`UPDATE` 不会刷新事务 A 的 Read View**。事务 A 之所以在最后一次快照读中看到了事务 B 新插入的那一行，是因为 `UPDATE` 走当前读命中了该行，并将其隐藏字段 `DB_TRX_ID` 改写为事务 A 自身的事务 ID（`creator_trx_id`）。随后快照读复用旧 Read View 时，根据“本事务自身修改的记录对自己可见”的规则，该行便出现在结果集中。
+
+2. **先快照读，再 `SELECT ... FOR UPDATE` 当前读**：首次快照读未加间隙锁，期间其他事务插入新行并提交后，后续当前读直接读取最新已提交版本，结果集也会多出新行。
+
+**工程规避**：在需要严格避免幻读的事务中，起始查询就使用 `SELECT ... FOR UPDATE` 走当前读并加 Next-Key Lock，避免在同一个事务内先快照读再转当前读。
 
 # MVCC
 
@@ -236,19 +238,16 @@ Read View 是事务执行快照读时生成的"快照"，记录当前活跃事�
 | `max_trx_id` | 下一个要分配的事务 ID（即最大事务 ID + 1） |
 | `creator_trx_id` | 当前创建 Read View 的事务 ID |
 
-**可见性规则：**
+**可见性规则（按以下顺序依次判断该版本记录的 `DB_TRX_ID`）：**
 
-```
-DB_TRX_ID = 这行的最新修改事务 ID
+1. **`DB_TRX_ID == creator_trx_id`** → 可见（当前事务自己修改的版本）。
+2. **`DB_TRX_ID < min_trx_id`** → 可见（修改该版本的事务在生成 Read View 前早已提交）。
+3. **`DB_TRX_ID >= max_trx_id`** → 不可见（修改该版本的事务在生成 Read View 之后才开启）。
+4. **`min_trx_id <= DB_TRX_ID < max_trx_id`** → 检查 `DB_TRX_ID` 是否在 `m_ids` 列表中：
+   - 在 `m_ids` 中 → 不可见（生成 Read View 时该事务仍未提交）。
+   - 不在 `m_ids` 中 → 可见（生成 Read View 时该事务已经提交）。
 
-如果 DB_TRX_ID < min_trx_id        → ✅ 可见（该事务已提交）
-如果 DB_TRX_ID >= max_trx_id       → ❌ 不可见（是未来事务）
-如果 min_trx_id ≤ DB_TRX_ID       → 检查 DB_TRX_ID 是否在 m_ids 中
-    ├── 在 m_ids 中               → ❌ 不可见（还没提交）
-    └── 不在 m_ids 中             → ✅ 可见（已提交）
-```
-
-**不可见时顺着版本链找上一版，直到找到可见的版本。**
+**如果当前版本不可见，则顺着 `DB_ROLL_PTR` 指向的 `undo log` 版本链继续检查上一版本，直到找到第一条可见的版本（或到达链尾返回空）。**
 
 ### MVCC 怎么实现不同隔离级别
 
@@ -300,7 +299,7 @@ WAL 思路：
 
 **为什么快：** redo log 是**顺序写磁盘**（追加），而刷数据页是**随机写**（16KB page 分散在磁盘各处），顺序写比随机写快几个数量级。
 
-**关键点：** 只有 redo log 刷盘成功，事务才算真正提交成功——这也是两阶段提交要解决的一致性问题的由来。
+**关键点：** 事务提交时必须保证 redo log 与 binlog 状态一致，两份日志分属 InnoDB 引擎层与 Server 层，需要通过内部 XA 两阶段提交（2PC）协调持久化顺序。
 
 ## binlog 是什么？格式 statement /row/mixed 区别
 
@@ -327,22 +326,20 @@ binlog 是 **Server 层**的逻辑日志，记录所有修改数据的操作，�
 
 ## 事务提交时 redo log、binlog 两阶段提交原理
 
-**问题：** 事务提交要同时写 redo log 和 binlog 两份日志，如果写了一份就崩溃，会导致主库和从库数据不一致。
+**问题：** 事务提交需要同时持久化 InnoDB 的 redo log 与 Server 层的 binlog。如果只写完其中一份就发生崩溃，重启恢复后会导致主库数据与依赖 binlog 同步的从库数据不一致。
 
-**两阶段提交（2PC）流程：**
+**内部 XA 两阶段提交（2PC）流程（两份日志通过唯一事务标识 `XID` 关联）：**
 
-```
-① 执行阶段：修改 Buffer Pool 数据页，写 undo log
-② prepare 阶段：写 redo log 并标记为 prepare 状态，刷盘
-③ commit 阶段：写 binlog 并刷盘
-④ 提交：把 redo log 状态改为 commit，事务提交完成
-```
+1. **执行阶段**：修改 Buffer Pool 中的数据页，写入 undo log。
+2. **Prepare 阶段（InnoDB）**：将修改记录写入 redo log 并标记为 `PREPARED` 状态，刷入磁盘（依赖 `innodb_flush_log_at_trx_commit = 1`）。
+3. **Commit 阶段第一步（Server 层）**：将携带相同 `XID` 的完整事务事件写入 binlog 并刷入磁盘（依赖 `sync_binlog = 1`）。
+4. **Commit 阶段第二步（InnoDB）**：在 redo log 中写入该事务的 `COMMITTED` 标记，事务提交完成并返回客户端。
 
-**崩溃恢复时的判断：**
+**崩溃恢复时的判定逻辑：**
 
-| 崩溃时状态 | 恢复动作 | 原因 |
+| 崩溃时日志状态 | 恢复动作 | 原因 |
 |-----------|---------|------|
-| redo log = prepare，binlog 没写完 | **回滚** | binlog 不完整，从库没有这条记录，主库也不能提交 |
-| redo log = prepare，binlog 已写完 | **提交** | binlog 有这条记录，从库会同步，主库必须提交保持一致 |
+| redo log 为 `PREPARED`，binlog 中**不存在**该 `XID` 的完整记录 | **回滚** | binlog 未写完，从库不会同步该事务，主库回滚保持一致 |
+| redo log 为 `PREPARED`，binlog 中**存在**该 `XID` 的完整记录 | **提交** | binlog 已完整持久化，从库会重放该事务，主库直接提交保持一致 |
 
-**为什么要两阶段：** 让 redo log 和 binlog 达成一致——要么都写、要么都不写。这样主库的崩溃恢复结果和从库（靠 binlog 同步）永远一致，不会出现主从数据不一致。redo log 是 InnoDB 私有日志（用于恢复），binlog 是 Server 层日志（用于复制），两者分属不同层，必须用 2PC 协调。
+因此，崩溃恢复时判断一个 `PREPARED` 事务提交还是回滚的核心依据，在于 binlog 中是否存在对应 `XID` 的完整记录。通过两阶段提交，主库崩溃恢复结果与从库复制结果始终保持一致。

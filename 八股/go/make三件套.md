@@ -4,30 +4,23 @@
 
 切片是对数组的封装。实际上是一个结构体,包含三个字段:长度、容量、数组
 
-```Go
+```go
 type slice struct {
-        array unsafe.Pointer // 元素指针len   
-        int // 长度 cap   
-        int // 容量
+	array unsafe.Pointer // 指向底层数组的指针
+	len   int            // 当前元素个数
+	cap   int            // 底层数组可用容量
 }
 ```
 
 ## 扩容机制
 
-1.17及以前
+按以下三步计算新容量：
 
-1. 如果期望容量大于当前容量的两倍就会使用期望容量；
-    
-2. 如果当前切片的容量小于 1024 就会将容量翻倍；
-    
-3. 如果当前切片的容量大于等于 1024 就会每次增加 25% 的容量，直到新容量大于期望容量；
-    
-
-Go1.18及以后，引入了新的扩容规则：
-
-当原slice容量(oldcap)小于256的时候，新slice(newcap)容量为原来的2倍；原slice容量超过256，新slice容量newcap = oldcap+(oldcap+3*256)/4
-
-  =5*oldcap/4+3*64
+1. **大跨度扩容**：如果期望容量 `newLen > 2 * oldCap`，直接使用 `newLen` 作为目标容量。
+2. **常规增长**：
+   - 当 `oldCap < 256` 时，新容量翻倍：`newCap = 2 * oldCap`。
+   - 当 `oldCap >= 256` 时，循环按平滑公式递增：`newCap += (newCap + 3*256) / 4`，直到 `newCap >= newLen`（增长比例从 2 倍平滑过渡到接近 1.25 倍）。
+3. **内存对齐（`roundupsize`）**：算出逻辑容量后，再按元素字节大小对照 Go 内存分配器的 size class 规格向上取整，最终得到的容量可能略大于公式计算值。
 
 ## 切片截取
 
@@ -103,9 +96,18 @@ func main() {
 }
 ```
 
-## map是否并发安全
+## map 扩容机制
 
-在查找、赋值、遍历、删除的过程中都会**检测写标志**，一旦发现**写标志已经被置位**（说明已经有 goroutine 在写），则直接 **throw**（runtime 触发 fatal error，不可被 recover 捕获）。
+触发扩容分为两种情况：
+
+1. **双倍扩容（翻倍增长）**：当装载因子 `count / 2^B > 6.5` 时触发，桶数组容量扩大为原来的 2 倍（`B + 1`），用于降低哈希冲突。
+2. **等量扩容（整理碎片）**：装载因子未超过 6.5，但溢出桶数量过多（`B < 15` 时 `noverflow >= 2^B`，`B >= 15` 时 `noverflow >= 2^15`）时触发。常见于频繁插入后又大量删除导致桶内空洞分散、溢出桶链过长，等量扩容将键值对重新紧凑排列到等大的新桶数组中。
+
+**渐进式迁移**：扩容时 `oldbuckets` 指向旧桶数组、`buckets` 指向新桶数组，不会一次性拷贝全部数据造成 STW 抖动，而是在后续每次写入或删除操作时顺带迁移 1 到 2 个旧桶，并推进 `nevacuate` 计数器，直到全部旧桶迁移完毕后释放 `oldbuckets`。
+
+## map 是否并发安全
+
+不安全。多 goroutine 并发读是安全的；只要存在并发写入或删除（读写并发、写写并发），运行时会在操作时检查 `hmap.flags` 的写标志位，一旦发现写标志已置位，直接触发 `fatal error` 终止进程（无法通过 `recover` 捕获）。
 
 ## map的key一定要是可比较的吗?
 
@@ -144,7 +146,7 @@ Channel的底层是一个名为`hchan`的结构体，核心包含几个关键组
 
 **环形缓冲区**：有缓冲channel内部维护一个固定大小的环形队列，用`buf`指针指向缓冲区，`sendx`和`recvx`分别记录发送和接收的位置索引。
 
-**两个等待队列**`sendq和recvq`：用来管理阻塞的goroutine。`sendq`存储因channel满而阻塞的发送者，`recvq`存储因channel空而阻塞的接收者(sudog)。这些队列用双向链表实现(可以实现O(1)删除中间goroutinue)，当条件满足时会唤醒对应的goroutine。
+**两个等待队列** `sendq` 和 `recvq`：用来管理阻塞的 goroutine。`sendq` 存储因 channel 满而阻塞的发送者，`recvq` 存储因 channel 空而阻塞的接收者（封装为 `sudog`）。队列用双向链表实现，支持 $O(1)$ 移除中间节点，当条件满足时唤醒对应 goroutine。
 
 **互斥锁**：`hchan`内部有个mutex，所有的发送、接收操作都需要先获取锁，用来保证并发安全。虽然看起来可能影响性能，但Go的调度器做了优化，大多数情况下锁竞争并不激烈。
 
@@ -184,16 +186,16 @@ type hchan struct {
 
 1. 首先是**检查是否有等待的接收者**。如果`recvq`队列不为空，说明有goroutine在等待接收数据，这时会直接把**数据传递给等待的接收者**，**跳过缓冲区**，这是最高效的路径。**同时会唤醒对应的goroutine继续执行**。
     
-2. 如果**没有等待接收者**，就**尝试写入缓冲区**。检查缓冲区是否还有空间，如果`qcount < dataqsiz`，就把数据复制到`buf[sendx]`位置，然后更新`sendx`索引和`qcount`计数。这是无缓冲或缓冲区未满时的正常流径。
+2. 如果**没有等待接收者**，对于有缓冲 channel 就**尝试写入缓冲区**。检查 `qcount < dataqsiz`，有空位则将数据复制到 `buf[sendx]`，然后更新 `sendx` 与 `qcount`（无缓冲 channel 的 `dataqsiz` 为 0，直接进入下一步阻塞）。
     
-3. 当**缓冲区满了就需要阻塞等待**。创建一个`sudog`结构体**包装当前goroutine和要发送的数据**，加入到`sendq`等待队列中，然后调用`gopark`让当前goroutine进入阻塞状态，让出CPU给其他goroutine。
+3. 当**无缓冲区或缓冲区已满时需要阻塞等待**。创建一个 `sudog` 结构体**包装当前 goroutine 和要发送的数据**，加入到 `sendq` 等待队列中，然后调用 `gopark` 让当前 goroutine 进入阻塞状态，让出执行权给其他 goroutine。
     
 
-被唤醒后继续执行。当有接收者从channel读取数据后，会从`sendq`中唤醒一个等待的发送者，被唤醒的goroutine会完成数据发送并继续执行。
+被唤醒后继续执行。当有接收者从 channel 读取数据后，会从 `sendq` 中唤醒一个等待的发送者，被唤醒的 goroutine 会完成数据发送并继续执行。
 
-还有个特殊情况是向已关闭的channel发送数据会直接panic。这是Go语言的设计原则，防止向已关闭的通道写入数据。
+向已关闭的 channel 发送数据会直接触发 `panic`。
 
-## 读取数据+
+## 读取数据
 
 从channel读取数据也有几个关键步骤：
 
@@ -214,11 +216,10 @@ type hchan struct {
 
 Channel引起内存泄漏最常见的是**引起goroutine泄漏**从而导致的**间接内存泄漏**，当goroutine阻塞在channel操作上永远无法退出时，**goroutine本身和它引用的所有变量都无法被GC回收**。比如一个goroutine在等待接收数据，但发送者已经退出了，这个接收者就会永远阻塞下去。或者select语句使用不当，在没有default分支的select中，如果所有case都无法执行，goroutine会永远阻塞。出现内存泄漏
 
-## channel关闭
+## channel 关闭
 
-试图**重复关闭一个channel**、，关闭一个**nil值的channel**、关闭**只有一个接收方向的channel**都将导致panic异常。
-
-往**已关闭的channel**写入数据会直接panic。
+- **运行时触发 `panic`**：重复关闭已关闭的 channel、关闭 `nil` channel、向已关闭的 channel 发送数据。
+- **编译期直接报错**：关闭只读 channel（`<-chan T`），在编译阶段即被拒绝，无法通过编译。
 
 ## Select
 
@@ -250,162 +251,176 @@ default:
 ```
 # 代码题
 ## 控制协程超时退出
-### withTimeout
+### `context.WithTimeout`
 ```go
-package main  
-  
-import (  
-    "context"  
-    "fmt"    "time")  
-  
-func main() {  
-    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)  
-    defer cancel()  
-    done := make(chan struct{})  
-    go func() {  
-       for {  
-          select {  
-          case <-ctx.Done():  
-             return  
-          default:  
-             fmt.Println("正在执行任务")  
-             time.Sleep(3 * time.Second)  
-             close(done) 
-             return  
-          }  
-       }  
-    }()  
-    select {  
-    case <-done:  
-       fmt.Println("任务完成")  
-    case <-ctx.Done():  
-       fmt.Println("任务取消")  
-    }  
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+
+		fmt.Println("正在执行任务")
+		select {
+		case <-ctx.Done():
+			fmt.Println("子协程收到取消信号，退出")
+			return
+		case <-timer.C:
+			fmt.Println("子协程任务执行完毕")
+		}
+	}()
+
+	select {
+	case <-done:
+		fmt.Println("任务完成")
+	case <-ctx.Done():
+		fmt.Println("任务超时取消")
+		<-done // 等待子协程完成清理并退出
+	}
 }
 ```
-### After
+### `time.After`
 ```go
-package main  
-  
-import "time"  
-  
-func main() {  
-    done := make(chan struct{})  
-    go func() {  
-       timeout := time.After(2 * time.Second)  
-       for {  
-          select {  
-          case <-timeout:  
-             close(done)  
-             return  
-          default:  
-             time.Sleep(1 * time.Second)  
-             println("working")  
-          }  
-       }  
-    }()  
-    <-done  
-    println("done")  
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		timeout := time.After(2 * time.Second)
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-timeout:
+				return
+			case <-ticker.C:
+				fmt.Println("working")
+			}
+		}
+	}()
+	<-done
+	fmt.Println("done")
 }
 ```
 ## 实现子任务出错退出和全部完成时通知
-### done模拟ctx
+### `done` channel 版本
 ```go
-package main  
-  
-import (  
-    "errors"  
-    "fmt"    "sync")  
-  
-func work(i int, done chan struct{}) error {  
-    select {  
-    case <-done:  
-       return nil  
-    default:  
-       if i == 60 {  
-          return errors.New("失败了")  
-       }  
-       select {  
-       case <-done:  
-          return nil  
-       default:  
-          fmt.Println("执行子任务:", i)  
-       }  
-       return nil  
-    }  
-}  
-  
-func main() {  
-    done := make(chan struct{})  
-    wg := &sync.WaitGroup{}  
-    var once sync.Once  
-    for i := 0; i < 10; i++ {  
-       wg.Add(1)  
-       go func(i int) {  
-          defer wg.Done()  
-          err := work(i, done)  
-          if err != nil {  
-             once.Do(func() {  
-                close(done)  
-             })  
-          }  
-       }(i)  
-    }  
-    wg.Wait()  
-    select {  
-    case <-done:  
-       fmt.Println("有失败的goroutine...")  
-    default:  
-       fmt.Println("所有goroutine都执行完毕")  
-    }  
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+func work(i int, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+
+	if i == 6 {
+		return errors.New("失败了")
+	}
+	fmt.Println("执行子任务:", i)
+	return nil
+}
+
+func main() {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var once sync.Once
+
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := work(i, done); err != nil {
+				once.Do(func() {
+					close(done)
+				})
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	select {
+	case <-done:
+		fmt.Println("有失败的 goroutine")
+	default:
+		fmt.Println("所有 goroutine 都执行完毕")
+	}
 }
 ```
-### ctx版本
-- 有err则cancel
-- 无论怎样都wg.Done()
-- 最后看ctx有无被cancel
+### `context.WithCancel` 版本
+- 有 error 则直接调用 `cancel()`（`cancel` 本身并发安全且幂等，无需套 `sync.Once`）
+- 入口处 `defer cancel()` 确保全部成功时也能释放 context 资源
+- 无论成功或失败都 `defer wg.Done()`
+- `wg.Wait()` 返回后检查 `ctx.Err()` 判断是否存在失败任务
+
 ```go
-package main  
-  
-import (  
-    "context"  
-    "errors"    "fmt"    "sync")  
-  
-func work(ctx context.Context, i int) error {  
-    select {  
-    case <-ctx.Done():  
-       return nil  
-    default:  
-       if i == 6 {  
-          return errors.New("失败了")  
-       }  
-       fmt.Println("执行子任务:", i)  
-       return nil  
-    }  
-}  
-  
-func main() {  
-    wg := &sync.WaitGroup{}  
-    ctx, cancel := context.WithCancel(context.Background())  
-    var once sync.Once  
-    for i := 0; i < 10; i++ {  
-       wg.Add(1)  
-       go func(i int) {  
-          defer wg.Done()  
-          err := work(ctx, i)  
-          if err != nil {  
-             once.Do(func() {  
-                cancel()  
-             })  
-          }  
-       }(i)  
-    }  
-    wg.Wait()  
-    select {  
-    case <-ctx.Done():  
-       fmt.Println("有失败的goroutine...")  
-    default:  
-       fmt.Println("所有goroutine都执行完毕")  
-    }  
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+func work(ctx context.Context, i int) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	default:
+	}
+
+	if i == 6 {
+		return errors.New("失败了")
+	}
+	fmt.Println("执行子任务:", i)
+	return nil
+}
+
+func main() {
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := work(ctx, i); err != nil {
+				cancel()
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	if ctx.Err() != nil {
+		fmt.Println("有失败的 goroutine")
+	} else {
+		fmt.Println("所有 goroutine 都执行完毕")
+	}
 }
 ```
